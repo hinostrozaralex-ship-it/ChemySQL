@@ -2,6 +2,22 @@
 
 Todos los cambios relevantes de **ChemySQL** se documentan en este archivo.
 
+## [1.8.0] - 2026-11-30
+
+### Añadido y mejorado
+* **Carpeta Dedicada por Proyecto y Auto-Guardado Completo (`<carpeta>/<proyecto>/`):**
+  * Cada proyecto ahora vive en su propia subcarpeta dentro del espacio de trabajo conectado (con compatibilidad y migración transparente de proyectos planos `.db` anteriores).
+  * Nuevo botón **`Guardar Proyecto`** en la cabecera y sincronización automática al desplegar/actualizar el esquema: guarda y mantiene actualizados `.chemysql` (paquete portable completo con `.db` embebido, maquetación e historial), `.db`, `.mysql` (DDL MySQL), `.sql` (DDL estándar/SQLite), `_script.sql` (script activo del Editor SQL), `_chen.png` (Diagrama Conceptual Chen 2x) y `_er.png` (Lienzo ER 2x).
+* **Aislamiento Total de Proyectos, Clonación (`_v2`) y Confirmación `CREATE DATABASE / USE`:**
+  * Modal de confirmación (**Aislamiento de Proyecto SQL**) cuando el script del editor contiene `CREATE DATABASE` o `USE` hacia otra base de datos distinta a la activa: permite elegir entre ejecutar aislado dentro del proyecto actual o abrir/crear el otro proyecto, evitando errores falsos de *"la tabla ya existe"*.
+  * Botón **Clonar (`_v2`)** en 1 clic sobre cada tarjeta de proyecto del panel lateral para crear nuevas versiones 100 % independientes en su propia carpeta.
+  * Auto-nombrado seguro en `+ Nuevo Proyecto` y respeto estricto del nombre elegido (`preserve_db_name`) al generar esquemas desde texto.
+* **Motor `Texto a Esquema` de Alta Precisión:**
+  * Conmutador **Modo Estricto vs. Enriquecido** en la barra `Texto a Esquema` para crear únicamente las columnas citadas explícitamente cuando se requiera máxima fidelidad.
+  * Captura de **atributos libres personalizados** en español e inglés (`aforo`, `licencia`, `bio`, `peso`, `altura`, etc.) con inferencia semántica ampliada.
+  * Detección de **relaciones direccionales (`1:1`, `1:N`, `N:M`), reflexivas (`empleados → jefe_id`, `categorias → categoria_padre_id`)** y políticas `ON DELETE CASCADE` desde el texto.
+  * Soporte de **notación relacional compacta** tipo libro de texto (`SOCIO(num_socio PK, dni CHAR(9) UNIQUE, ...)`), extracción automática de `CHECK IN (...)` desde prosa (`valores 'S' o 'N'`) y claves primarias compuestas sin paréntesis obligatorios.
+
 ## [1.7.0] - 2026-11-26
 
 ### Añadido y mejorado

@@ -1024,11 +1024,64 @@ class RelationalDiagramController {
     /* =========================================================================
        EXPORTACIÓN DE ALTA CALIDAD (SVG Y PNG)
        ========================================================================= */
+    _estimateSvgBounds(root) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        const addPt = (x, y) => {
+            if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+        };
+        root.querySelectorAll("rect").forEach((el) => {
+            const x = parseFloat(el.getAttribute("x") || "0");
+            const y = parseFloat(el.getAttribute("y") || "0");
+            const w = parseFloat(el.getAttribute("width") || "0");
+            const h = parseFloat(el.getAttribute("height") || "0");
+            addPt(x, y);
+            addPt(x + w, y + h);
+        });
+        root.querySelectorAll("ellipse").forEach((el) => {
+            const cx = parseFloat(el.getAttribute("cx") || "0");
+            const cy = parseFloat(el.getAttribute("cy") || "0");
+            const rx = parseFloat(el.getAttribute("rx") || "0");
+            const ry = parseFloat(el.getAttribute("ry") || "0");
+            addPt(cx - rx, cy - ry);
+            addPt(cx + rx, cy + ry);
+        });
+        root.querySelectorAll("polygon").forEach((el) => {
+            const pts = (el.getAttribute("points") || "").trim().split(/\s+/);
+            pts.forEach((pair) => {
+                const [px, py] = pair.split(",").map(Number);
+                addPt(px, py);
+            });
+        });
+        root.querySelectorAll("line").forEach((el) => {
+            addPt(parseFloat(el.getAttribute("x1") || "0"), parseFloat(el.getAttribute("y1") || "0"));
+            addPt(parseFloat(el.getAttribute("x2") || "0"), parseFloat(el.getAttribute("y2") || "0"));
+        });
+        if (!Number.isFinite(minX)) {
+            return { x: 0, y: 0, width: 900, height: 600 };
+        }
+        return { x: minX, y: minY, width: Math.max(300, maxX - minX), height: Math.max(220, maxY - minY) };
+    }
+
     _buildExportableSvgString() {
         if (!this.svg) return null;
         const root = this.svg.querySelector("#reldiag-root");
         if (!root) return null;
-        const bbox = root.getBBox();
+        let bbox = null;
+        try {
+            bbox = root.getBBox();
+        } catch (_) {
+            bbox = null;
+        }
+        if (!bbox || bbox.width < 10 || bbox.height < 10) {
+            bbox = this._estimateSvgBounds(root);
+        }
         const pad = 36;
         const width = Math.max(400, Math.ceil(bbox.width + pad * 2));
         const height = Math.max(300, Math.ceil(bbox.height + pad * 2));
@@ -1167,6 +1220,56 @@ class RelationalDiagramController {
             );
         };
         img.src = url;
+    }
+
+    async getChenPngDataUrl(contractOverride = null) {
+        const targetContract = contractOverride || this.contract;
+        if (!targetContract || !targetContract.tables || targetContract.tables.length === 0 || !this.svg) {
+            return null;
+        }
+        const prevContract = this.contract;
+        const prevSubmode = this.submode;
+        const prevInner = this.svg.innerHTML;
+        try {
+            this.contract = targetContract;
+            this.submode = "chen";
+            this._renderChenDiagram();
+            const built = this._buildExportableSvgString();
+            if (!built) return null;
+
+            const scale = 2;
+            const canvas = document.createElement("canvas");
+            canvas.width = built.width * scale;
+            canvas.height = built.height * scale;
+            const ctx = canvas.getContext("2d");
+
+            const svgBlob = new Blob([built.svgStr], { type: "image/svg+xml;charset=utf-8" });
+            const url = URL.createObjectURL(svgBlob);
+            return await new Promise((resolve) => {
+                const img = new Image();
+                img.onload = () => {
+                    ctx.scale(scale, scale);
+                    ctx.drawImage(img, 0, 0);
+                    URL.revokeObjectURL(url);
+                    try {
+                        resolve(canvas.toDataURL("image/png"));
+                    } catch (_) {
+                        resolve(null);
+                    }
+                };
+                img.onerror = () => {
+                    URL.revokeObjectURL(url);
+                    resolve(null);
+                };
+                img.src = url;
+            });
+        } finally {
+            this.contract = prevContract;
+            this.submode = prevSubmode;
+            if (prevSubmode !== "chen" && prevInner) {
+                this.svg.innerHTML = prevInner;
+            }
+        }
     }
 
     _esc(str) {

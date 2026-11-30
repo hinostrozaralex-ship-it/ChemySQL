@@ -3477,3 +3477,47 @@ html[data-viewport="mobile"] body {
     color: var(--accent-cyan);
     font-weight: 700;
 }
+
+/* v1.8.0: Acciones de tarjeta de proyecto (Clonar + Eliminar) y Toggle Modo Estricto NLP */
+.db-item-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+}
+
+.btn-clone-inline {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 3px 4px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0.72;
+    transition: color 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.btn-clone-inline:hover {
+    opacity: 1;
+    color: var(--accent-cyan);
+    background-color: var(--accent-cyan-tint);
+}
+
+.nlp-strict-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+    padding: 2px 4px;
+}
+
+.nlp-strict-toggle input[type="checkbox"] {
+    accent-color: var(--accent-cyan);
+    cursor: pointer;
+}

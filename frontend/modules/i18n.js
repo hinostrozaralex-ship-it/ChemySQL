@@ -285,4 +285,10 @@ export function applyLanguageToDOM(lang = "es") {
     if (langBtn) {
         langBtn.textContent = l === "en" ? "EN · ES" : "ES · EN";
     }
+
+    setSpanText("#btn-save-project-bundle", l === "en" ? "Save Project" : "Guardar Proyecto");
+    const strictLbl = document.getElementById("nlp-strict-mode-label");
+    if (strictLbl) {
+        strictLbl.textContent = l === "en" ? "Strict mode (cited fields only)" : "Modo estricto (solo campos citados)";
+    }
 }

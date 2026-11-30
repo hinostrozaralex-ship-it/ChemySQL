@@ -26,7 +26,8 @@ Combina el rigor de un motor SQL real (SQLite local) con un **auditor relacional
 
 ## Características principales
 
-* **Motor Determinista Texto → Esquema (Español / English, barra desplegable):** transforma descripciones en español o inglés (texto libre o especificaciones técnicas estructuradas `Tabla` / `Table`) en un *Contrato Maestro JSON* con entidades, tipos semánticos (`DECIMAL(10,2)`, `DATE`, `BOOLEAN`, `VARCHAR UNIQUE`), claves primarias simples/compuestas, columnas calculadas y relaciones `1:1`, `1:N` y `N:M`.
+* **Motor Determinista Texto → Esquema (Español / English, barra desplegable):** transforma descripciones en español o inglés (texto libre con **Modo Estricto / Enriquecido**, **notación relacional compacta** `TABLA(col1 PK, ...)` o especificaciones técnicas estructuradas `Tabla` / `Table`) en un *Contrato Maestro JSON* con entidades, atributos personalizados, tipos semánticos (`DECIMAL(10,2)`, `DATE`, `BOOLEAN`, `VARCHAR UNIQUE`), `CHECK IN` desde prosa, claves primarias simples/compuestas, columnas calculadas y relaciones `1:1`, `1:N`, `N:M` y reflexivas.
+* **Carpeta Dedicada por Proyecto + Clonación + Aislamiento SQL:** cada proyecto se organiza en su propia subcarpeta `<carpeta>/<proyecto>/` guardando y actualizando automáticamente **`.chemysql`** (paquete portable completo con `.db` embebido, maquetación e historial), **`.db`**, **`.mysql`**, **`.sql`** (DDL) + **`_script.sql`** (script activo), **`_chen.png`** (Conceptual Chen 2x) y **`_er.png`** (Lienzo ER 2x); incluye botón **Clonar (`_v2`)** en 1 clic y confirmación interactiva al detectar `CREATE DATABASE` / `USE` hacia otro proyecto.
 * **Lienzo ER Interactivo + Vistas + Undo/Redo (`Ctrl+Z` / `Ctrl+Y`):** arrastre de nodos con persistencia automática de maquetación, edición inline, creación de **Vistas Virtuales (`CREATE VIEW`)**, vinculación visual de claves foráneas y confirmación *Human-in-the-Loop* antes de materializar en disco.
 * **Diagrama Relacional Académico:** notación **Conceptual (Chen)** (entidades simples y débiles con discriminadores, rombos editables binarios/reflexivos/N-arios $\ge 3$ FKs, óvalos con distribución anti-colisión angular y opción `Mostrar FK Débil`) y **Paso a Tablas (Claves)** (`pk`, `nn`, `uk`, `fk`, `fx`, modo extendido `Mostrar Tipos / FK`), con cabecera de esquema y exportación vectorial **SVG** y **PNG** en alta resolución.
 * **Proyecto Portable (`.chemysql`) y Migraciones Protegidas:** exportación e importación de paquetes **`.chemysql`** (esquema, maquetación completa, historial y `.db` embebido) separados de copias físicas `.db` y scripts `.sql`; **Escudo Pre-Migración** con copias automáticas `.db.bak` en `workspaces/backups/` antes de reconstruir o eliminar tablas/columnas con datos.
@@ -66,15 +67,15 @@ ChemySQL/
 
 ## Descargar e instalar (Windows)
 
-Descarga el instalador oficial de Windows desde **GitHub Releases** o directamente desde [`installer_output/Setup-ChemySQL-1.7.0.exe`](installer_output/Setup-ChemySQL-1.7.0.exe) (no requiere Python instalado):
+Descarga el instalador oficial de Windows desde **GitHub Releases** o directamente desde [`installer_output/Setup-ChemySQL-1.8.0.exe`](installer_output/Setup-ChemySQL-1.8.0.exe) (no requiere Python instalado):
 
 <p>
-  <a href="https://github.com/hinostrozaralex-ship-it/ChemySQL/releases/download/v1.7.0/Setup-ChemySQL-1.7.0.exe">
-    <img src="https://img.shields.io/badge/Descargar%20ChemySQL%20v1.7.0-Windows%20(.exe)-10b981?style=for-the-badge&logo=windows&logoColor=white" alt="Descargar ChemySQL para Windows" />
+  <a href="https://github.com/hinostrozaralex-ship-it/ChemySQL/releases/download/v1.8.0/Setup-ChemySQL-1.8.0.exe">
+    <img src="https://img.shields.io/badge/Descargar%20ChemySQL%20v1.8.0-Windows%20(.exe)-10b981?style=for-the-badge&logo=windows&logoColor=white" alt="Descargar ChemySQL para Windows" />
   </a>
 </p>
 
-1. Haz clic en el botón superior para descargar **`Setup-ChemySQL-1.7.0.exe`** (o visita la página de [Releases](https://github.com/hinostrozaralex-ship-it/ChemySQL/releases/latest)).
+1. Haz clic en el botón superior para descargar **`Setup-ChemySQL-1.8.0.exe`** (o visita la página de [Releases](https://github.com/hinostrozaralex-ship-it/ChemySQL/releases/latest)).
 2. Ejecuta el instalador, elige tu idioma (**Español / English**) y sigue el asistente.
 3. Abre **ChemySQL** desde el menú Inicio o el acceso directo del escritorio.
 
@@ -116,7 +117,7 @@ python -m unittest discover -s tests -v
 # 1. Generar ejecutable nativo en dist/ChemySQL/ChemySQL.exe
 python -m PyInstaller --noconfirm --clean ChemySQL.spec
 
-# 2. (Opcional) Generar instalador único bilingüe Setup-ChemySQL-1.7.0.exe con Inno Setup 6
+# 2. (Opcional) Generar instalador único bilingüe Setup-ChemySQL-1.8.0.exe con Inno Setup 6
 iscc installer\ChemySQL.iss
 ```
 

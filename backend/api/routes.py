@@ -20,6 +20,7 @@ from backend.core.nlp_parser import to_snake_case
 from backend.core.schema_model import (
     AutoFixRequest,
     CellUpdateRequest,
+    CloneProjectRequest,
     CreateIndexRequest,
     DeploySchemaRequest,
     ExportFullSQLRequest,
@@ -34,6 +35,7 @@ from backend.core.schema_model import (
     RowInsertRequest,
     SaveDBAsRequest,
     SaveLayoutRequest,
+    SaveProjectBundleRequest,
     SaveSQLRequest,
     WorkspaceSelectRequest,
 )
@@ -192,11 +194,13 @@ def import_existing_sqlite_db() -> Dict[str, Any]:
             raise FileNotFoundError(f"El archivo '{src_file}' no existe.")
 
         clean_stem = to_snake_case(src_file.stem) or "base_importada"
-        dest_file = engine.workspaces_dir / f"{clean_stem}.db"
+        dest_dir = engine._project_dir(clean_stem, ensure=True)
+        dest_file = dest_dir / f"{clean_stem}.db"
         if src_file.resolve() != dest_file.resolve():
             shutil.copy2(src_file, dest_file)
 
         contract = engine.load_or_introspect_schema(clean_stem)
+        engine.save_project_bundle(contract)
         return {
             "imported": True,
             "db_name": clean_stem,
@@ -410,6 +414,35 @@ def open_portable_project_file(payload: Optional[ImportProjectRequest] = None) -
         raise HTTPException(status_code=400, detail=f"Error al abrir proyecto .chemysql: {exc}") from exc
 
 
+@router.post("/projects/save")
+def save_project_bundle_endpoint(req: SaveProjectBundleRequest) -> Dict[str, Any]:
+    """Guarda en <workspaces_dir>/<proyecto>/ el paquete completo (.chemysql, .mysql, .sql, _script.sql, _chen.png, _er.png)."""
+    try:
+        result = engine.save_project_bundle(
+            contract=req.schema_contract,
+            active_sql_script=req.active_sql_script,
+            chen_png_base64=req.chen_png_base64,
+            er_png_base64=req.er_png_base64,
+        )
+        result["databases"] = engine.list_databases()
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Error al guardar la carpeta del proyecto: {exc}") from exc
+
+
+@router.post("/projects/clone")
+def clone_project_endpoint(req: CloneProjectRequest) -> Dict[str, Any]:
+    """Crea una nueva versión 100% independiente de un proyecto existente en su propia carpeta."""
+    try:
+        return engine.clone_project(
+            source_db_name=req.source_db_name,
+            new_db_name=req.new_db_name,
+            new_title=req.new_title,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Error al clonar el proyecto: {exc}") from exc
+
+
 @router.post("/schema/save-layout")
 def save_visual_layout_endpoint(payload: SaveLayoutRequest) -> Dict[str, Any]:
     """Guarda silenciosamente posiciones X/Y del Lienzo ER y maquetación de Chen/Tablas en .schema.json."""
@@ -449,6 +482,8 @@ def infer_schema_from_text(req: NLPInferenceRequest) -> Dict[str, Any]:
             text=req.text,
             db_name=req.db_name,
             dialect=req.dialect,
+            strict_mode=req.strict_mode,
+            preserve_db_name=req.preserve_db_name,
         )
         engine.auditor.audit_schema(contract)
         return {
@@ -672,6 +707,7 @@ def execute_sql_query(req: QueryExecutionRequest) -> Any:
             db_name=req.db_name,
             sql=req.sql,
             confirmed_dangerous=req.confirmed_dangerous,
+            allow_db_switch=req.allow_db_switch,
             page=req.page,
             page_size=req.page_size,
         )

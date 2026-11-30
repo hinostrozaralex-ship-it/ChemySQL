@@ -569,6 +569,130 @@ class ERCanvasController {
         });
     }
 
+    async getErCanvasPngDataUrl(contractOverride = null) {
+        const contract = contractOverride || this.contract;
+        if (!contract || !contract.tables || contract.tables.length === 0) {
+            return null;
+        }
+        const isLight = document.documentElement.getAttribute("data-theme") === "light";
+        const bg = isLight ? "#f3f5f8" : "#0b0d12";
+        const cardBg = isLight ? "#ffffff" : "#141822";
+        const headerBg = isLight ? "#eff6ff" : "#1c2436";
+        const border = isLight ? "#cbd5e1" : "#2d364a";
+        const textPrimary = isLight ? "#0f172a" : "#edf1f7";
+        const textMuted = isLight ? "#475569" : "#94a3b8";
+        const pkColor = "#f59e0b";
+        const fkColor = "#38bdf8";
+        const lineColor = isLight ? "#2563eb" : "#3b82f6";
+
+        const NODE_W = 248;
+        const HEADER_H = 34;
+        const ROW_H = 24;
+        const PAD = 36;
+
+        const boxes = {};
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+
+        contract.tables.forEach((tbl, idx) => {
+            const x = Number.isFinite(tbl.position_x) ? tbl.position_x : 20 + (idx % 3) * 324;
+            const y = Number.isFinite(tbl.position_y) ? tbl.position_y : 20 + Math.floor(idx / 3) * 288;
+            const cols = tbl.columns || [];
+            const h = HEADER_H + Math.max(1, cols.length) * ROW_H + 10;
+            boxes[tbl.name] = { x, y, w: NODE_W, h, tbl };
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x + NODE_W > maxX) maxX = x + NODE_W;
+            if (y + h > maxY) maxY = y + h;
+        });
+
+        const vx = Math.floor(minX - PAD);
+        const vy = Math.floor(minY - PAD);
+        const vw = Math.max(520, Math.ceil(maxX - minX + PAD * 2));
+        const vh = Math.max(360, Math.ceil(maxY - minY + PAD * 2));
+
+        let edgesSvg = "";
+        (contract.relations || []).forEach((rel) => {
+            const src = boxes[rel.source_table];
+            const tgt = boxes[rel.target_table];
+            if (!src || !tgt) return;
+            const x1 = src.x + src.w / 2;
+            const y1 = src.y + src.h / 2;
+            const x2 = tgt.x + tgt.w / 2;
+            const y2 = tgt.y + tgt.h / 2;
+            const mx = (x1 + x2) / 2;
+            const my = (y1 + y2) / 2;
+            const card = this._escape(rel.cardinality || "1:N");
+            edgesSvg += `
+                <path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="${lineColor}" stroke-width="2" opacity="0.88" />
+                <rect x="${mx - 18}" y="${my - 10}" width="36" height="20" rx="6" fill="${bg}" stroke="${lineColor}" stroke-width="1.2" />
+                <text x="${mx}" y="${my + 4}" text-anchor="middle" fill="${lineColor}" font-size="10.5" font-weight="700">${card}</text>
+            `;
+        });
+
+        let nodesSvg = "";
+        Object.values(boxes).forEach(({ x, y, w, h, tbl }) => {
+            const cols = tbl.columns || [];
+            let rowsSvg = "";
+            cols.forEach((col, i) => {
+                const ry = y + HEADER_H + i * ROW_H;
+                const badge = col.is_pk ? "PK" : col.is_fk ? "FK" : col.is_unique ? "UK" : "";
+                const badgeColor = col.is_pk ? pkColor : col.is_fk ? fkColor : textMuted;
+                const typeStr = col.length ? `${col.data_type}(${col.length})` : col.data_type;
+                rowsSvg += `
+                    <line x1="${x}" y1="${ry}" x2="${x + w}" y2="${ry}" stroke="${border}" stroke-width="0.7" opacity="0.5" />
+                    ${badge ? `<text x="${x + 10}" y="${ry + 16}" fill="${badgeColor}" font-size="10" font-weight="700" font-family="Consolas, monospace">${badge}</text>` : ""}
+                    <text x="${x + (badge ? 34 : 10)}" y="${ry + 16}" fill="${textPrimary}" font-size="11.5" font-family="Consolas, monospace">${this._escape(col.name)}</text>
+                    <text x="${x + w - 10}" y="${ry + 16}" text-anchor="end" fill="${textMuted}" font-size="10.5" font-family="Consolas, monospace">${this._escape(typeStr)}</text>
+                `;
+            });
+            nodesSvg += `
+                <g>
+                    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="${cardBg}" stroke="${border}" stroke-width="1.6" />
+                    <rect x="${x}" y="${y}" width="${w}" height="${HEADER_H}" rx="8" fill="${headerBg}" />
+                    <rect x="${x}" y="${y + HEADER_H - 8}" width="${w}" height="8" fill="${headerBg}" />
+                    <text x="${x + 12}" y="${y + 22}" fill="${textPrimary}" font-size="13" font-weight="700" font-family="Segoe UI, system-ui, sans-serif">${this._escape(tbl.name)}</text>
+                    ${rowsSvg}
+                </g>
+            `;
+        });
+
+        const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="${vx} ${vy} ${vw} ${vh}">
+            <rect x="${vx}" y="${vy}" width="${vw}" height="${vh}" fill="${bg}" />
+            <g>${edgesSvg}</g>
+            <g>${nodesSvg}</g>
+        </svg>`;
+
+        const scale = 2;
+        const canvas = document.createElement("canvas");
+        canvas.width = vw * scale;
+        canvas.height = vh * scale;
+        const ctx = canvas.getContext("2d");
+        const svgBlob = new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(svgBlob);
+
+        return await new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+                ctx.scale(scale, scale);
+                ctx.drawImage(img, 0, 0);
+                URL.revokeObjectURL(url);
+                try {
+                    resolve(canvas.toDataURL("image/png"));
+                } catch (_) {
+                    resolve(null);
+                }
+            };
+            img.onerror = () => {
+                URL.revokeObjectURL(url);
+                resolve(null);
+            };
+            img.src = url;
+        });
+    }
+
     _escape(str) {
         return String(str || "")
             .replace(/&/g, "&amp;")

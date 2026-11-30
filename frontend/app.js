@@ -427,14 +427,24 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                                 </svg>
                                 <span class="db-item-name">${escapeHtml(displayTitle)}</span>
                             </div>
-                            <button type="button" class="btn-delete-inline" data-delete-db="${escapeHtml(
-                                db.db_name
-                            )}" title="Eliminar proyecto '${escapeHtml(displayTitle)}'" aria-label="Eliminar proyecto ${escapeHtml(displayTitle)}">
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                                    <polyline points="3 6 5 6 21 6"></polyline>
-                                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
-                                </svg>
-                            </button>
+                            <div class="db-item-actions">
+                                <button type="button" class="btn-clone-inline" data-clone-db="${escapeHtml(
+                                    db.db_name
+                                )}" title="Clonar como nueva versión independiente (_v2)" aria-label="Clonar proyecto ${escapeHtml(displayTitle)}">
+                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                                    </svg>
+                                </button>
+                                <button type="button" class="btn-delete-inline" data-delete-db="${escapeHtml(
+                                    db.db_name
+                                )}" title="Eliminar proyecto '${escapeHtml(displayTitle)}'" aria-label="Eliminar proyecto ${escapeHtml(displayTitle)}">
+                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                                        <polyline points="3 6 5 6 21 6"></polyline>
+                                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                                    </svg>
+                                </button>
+                            </div>
                         </div>
                     </div>
                 `;
@@ -454,6 +464,14 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
             });
         });
 
+        listEl.querySelectorAll("[data-clone-db]").forEach((btn) => {
+            btn.addEventListener("click", async (e) => {
+                e.stopPropagation();
+                const targetDb = btn.getAttribute("data-clone-db");
+                if (targetDb) await cloneDatabaseProject(targetDb);
+            });
+        });
+
         listEl.querySelectorAll("[data-delete-db]").forEach((btn) => {
             btn.addEventListener("click", (e) => {
                 e.stopPropagation();
@@ -461,6 +479,23 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 if (targetDb) requestDeleteProject(targetDb);
             });
         });
+    }
+
+    async function cloneDatabaseProject(sourceDbName) {
+        try {
+            const res = await apiFetch("/api/projects/clone", {
+                method: "POST",
+                body: JSON.stringify({ source_db_name: sourceDbName }),
+            });
+            if (res.cloned && res.db_name) {
+                state.databases = res.databases || state.databases;
+                await loadDatabaseProject(res.db_name);
+                await saveProjectBundle(true);
+                showToast(`Proyecto clonado de forma independiente en carpeta '${res.db_name}/'.`);
+            }
+        } catch (err) {
+            showToast(`Error al clonar proyecto: ${err.message}`);
+        }
     }
 
     function renderMigrationsHistory() {
@@ -1026,14 +1061,17 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
     /* ======================================================================
        Flujo Central: Inferencia NLP y Aprobación / Despliegue Explícito
        ====================================================================== */
-    async function runNLPInference() {
+    async function runNLPInference(options = {}) {
         const promptEl = document.getElementById("nlp-prompt-input");
         const dbNameEl = document.getElementById("nlp-db-name-input");
+        const strictEl = document.getElementById("nlp-strict-mode-toggle");
         const text = promptEl ? promptEl.value.trim() : "";
         const dbName = dbNameEl ? dbNameEl.value.trim() : "";
+        const strictMode = Boolean(strictEl && strictEl.checked);
+        const preserveDbName = Boolean(options && options.preserveDbName);
 
         if (!text) {
-            showToast("Escribe una descripción en español para generar el esquema.");
+            showToast("Escribe una descripción en español o inglés para generar el esquema.");
             return;
         }
 
@@ -1044,6 +1082,8 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     text: text,
                     db_name: dbName || null,
                     dialect: state.activeDialect,
+                    strict_mode: strictMode,
+                    preserve_db_name: preserveDbName,
                 }),
             });
             state.contract = res.schema_contract;
@@ -1149,14 +1189,65 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 state.explorer.activeTable = state.contract.tables[0].name;
                 await loadExplorerTableRows();
             }
+            // Sincronizar automáticamente en la carpeta del proyecto los PNGs (Chen y Lienzo ER) y el script activo
+            await saveProjectBundle(true);
             const bakNote = res.backup_path ? " (Backup .bak creado en backups/)" : "";
             showToast(
                 shouldPopulateMock
-                    ? `Esquema v${state.contract.version} aprobado y desplegado en workspaces/${state.contract.db_name}.db con datos de prueba coherentes.`
-                    : `Esquema v${state.contract.version} actualizado en workspaces/${state.contract.db_name}.db preservando los registros existentes.${bakNote}`
+                    ? `Esquema v${state.contract.version} aprobado y guardado en carpeta '${state.contract.db_name}/' con datos de prueba coherentes.`
+                    : `Esquema v${state.contract.version} actualizado en carpeta '${state.contract.db_name}/' preservando los registros existentes.${bakNote}`
             );
         } catch (err) {
             showToast(`Error al desplegar base de datos: ${err.message}`);
+        }
+    }
+
+    async function saveProjectBundle(silent = false) {
+        if (!state.contract) return;
+        try {
+            const activeScript =
+                sqlEditor && typeof sqlEditor.getValue === "function"
+                    ? sqlEditor.getValue()
+                    : (document.getElementById("sql-code-textarea")?.value || "");
+            let chenPng = null;
+            let erPng = null;
+            if (relationalDiagram && typeof relationalDiagram.getChenPngDataUrl === "function") {
+                try {
+                    chenPng = await relationalDiagram.getChenPngDataUrl(state.contract);
+                } catch (_) {
+                    chenPng = null;
+                }
+            }
+            if (erCanvas && typeof erCanvas.getErCanvasPngDataUrl === "function") {
+                try {
+                    erPng = await erCanvas.getErCanvasPngDataUrl(state.contract);
+                } catch (_) {
+                    erPng = null;
+                }
+            }
+            const res = await apiFetch("/api/projects/save", {
+                method: "POST",
+                body: JSON.stringify({
+                    schema_contract: state.contract,
+                    active_sql_script: activeScript,
+                    chen_png_base64: chenPng,
+                    er_png_base64: erPng,
+                }),
+            });
+            if (res.databases) {
+                state.databases = res.databases;
+                renderDatabasesSidebar();
+            }
+            if (!silent) {
+                const count = (res.files || []).length;
+                showToast(
+                    `Proyecto guardado en '${res.db_name}/' (${count} archivos actualizados: .chemysql, .mysql, .sql, Chen PNG y ER PNG).`
+                );
+            }
+        } catch (err) {
+            if (!silent) {
+                showToast(`Error al guardar carpeta del proyecto: ${err.message}`);
+            }
         }
     }
 
@@ -1634,7 +1725,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         }
     }
 
-    async function executeSQLQuery(confirmedDangerous = false, targetPage = 1) {
+    async function executeSQLQuery(confirmedDangerous = false, targetPage = 1, allowDbSwitch = null) {
         const textarea = document.getElementById("sql-code-textarea");
         if (!textarea || !state.contract) return;
 
@@ -1643,6 +1734,8 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         let isSelection = false;
         if (confirmedDangerous) {
             sql = state.pendingDangerousSql;
+        } else if (allowDbSwitch && state.pendingDbSwitchSql) {
+            sql = state.pendingDbSwitchSql;
         } else if (targetPage > 1 && state.sqlResults.lastSql) {
             sql = state.sqlResults.lastSql;
         } else if (sqlEditor && typeof sqlEditor.getSelectedOrAllText === "function") {
@@ -1665,10 +1758,18 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     db_name: state.contract.db_name,
                     sql: sql,
                     confirmed_dangerous: confirmedDangerous,
+                    allow_db_switch: allowDbSwitch,
                     page: targetPage,
                     page_size: state.sqlResults.pageSize || 100,
                 }),
             });
+
+            if (res.requires_db_switch_confirm) {
+                state.pendingDbSwitchSql = sql;
+                openDbSwitchModal(res);
+                return;
+            }
+            state.pendingDbSwitchSql = null;
             state.sqlResults.lastSql = sql;
             state.sqlResults.page = res.page || 1;
             state.sqlResults.totalPages = res.total_pages || 1;
@@ -1691,10 +1792,11 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 if (res.ddl_previews) state.ddlPreviews = res.ddl_previews;
                 if (res.databases) state.databases = res.databases;
                 syncAllViews();
+                await saveProjectBundle(true);
                 if (res.switched_db) {
-                    showToast(`Base de datos activa: ${res.switched_db}.db (Esquema y Lienzo ER sincronizados).`);
+                    showToast(`Base de datos activa: ${res.switched_db}.db (Esquema, Lienzo ER y carpeta sincronizados).`);
                 } else {
-                    showToast("Cambios DDL aplicados y sincronizados con el Lienzo ER y el Auditor.");
+                    showToast("Cambios DDL aplicados y sincronizados con el Lienzo ER, Auditor y carpeta del proyecto.");
                 }
             } else {
                 await refreshDatabasesList();
@@ -3002,12 +3104,32 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         }
     }
 
+    function openDbSwitchModal(info) {
+        const modal = document.getElementById("db-switch-modal");
+        const msgEl = document.getElementById("db-switch-message");
+        const stayBtn = document.getElementById("btn-db-switch-stay");
+        const goBtn = document.getElementById("btn-db-switch-go");
+        if (!modal || !msgEl) return;
+        const existsTxt = info.target_exists
+            ? "ya existe en tu carpeta (puede contener tablas previas)"
+            : "aún no existe y se crearía en una carpeta nueva";
+        msgEl.textContent =
+            `Tu script contiene '${info.statement_type} ${info.target_db}', pero actualmente estás trabajando en el proyecto '${info.current_db}'. ` +
+            `La base de datos '${info.target_db}' ${existsTxt}. ¿Dónde deseas ejecutar el script?`;
+        if (stayBtn) stayBtn.textContent = `Ejecutar en '${info.current_db}' (aislado)`;
+        if (goBtn) goBtn.textContent = info.target_exists ? `Abrir '${info.target_db}'` : `Crear y abrir '${info.target_db}'`;
+        modal.classList.remove("hidden");
+    }
+
     function bindProjectAndDeleteModals() {
         const newModal = document.getElementById("new-project-modal");
         const delModal = document.getElementById("confirm-delete-modal");
+        const dbSwitchModal = document.getElementById("db-switch-modal");
 
         const openNewProj = () => {
-            const idx = state.databases.length + 1;
+            const existingNames = new Set((state.databases || []).map((d) => String(d.db_name || "").toLowerCase()));
+            let idx = 1;
+            while (existingNames.has(`proyecto_${idx}`)) idx += 1;
             document.getElementById("new-proj-name").value = `proyecto_${idx}`;
             document.getElementById("new-proj-title").value = `Proyecto Relacional ${idx}`;
             document.getElementById("new-proj-prompt").value = "";
@@ -3016,8 +3138,26 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
 
         const btnHeaderNew = document.getElementById("btn-new-project");
         const btnSidebarNew = document.getElementById("btn-sidebar-new-project");
+        const btnSaveBundle = document.getElementById("btn-save-project-bundle");
         if (btnHeaderNew) btnHeaderNew.addEventListener("click", openNewProj);
         if (btnSidebarNew) btnSidebarNew.addEventListener("click", openNewProj);
+        if (btnSaveBundle) btnSaveBundle.addEventListener("click", () => saveProjectBundle(false));
+
+        if (dbSwitchModal) {
+            const closeSwitch = () => dbSwitchModal.classList.add("hidden");
+            document.getElementById("btn-cancel-db-switch")?.addEventListener("click", () => {
+                state.pendingDbSwitchSql = null;
+                closeSwitch();
+            });
+            document.getElementById("btn-db-switch-stay")?.addEventListener("click", async () => {
+                closeSwitch();
+                await executeSQLQuery(false, 1, "stay");
+            });
+            document.getElementById("btn-db-switch-go")?.addEventListener("click", async () => {
+                closeSwitch();
+                await executeSQLQuery(false, 1, "switch");
+            });
+        }
 
         const closeNew = () => newModal.classList.add("hidden");
         document.getElementById("btn-close-new-proj-modal").addEventListener("click", closeNew);
@@ -3032,7 +3172,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
             if (promptVal) {
                 document.getElementById("nlp-db-name-input").value = nameVal || "nuevo_proyecto";
                 document.getElementById("nlp-prompt-input").value = promptVal;
-                await runNLPInference();
+                await runNLPInference({ preserveDbName: true });
             } else {
                 createBlankProjectContract(nameVal, titleVal);
             }

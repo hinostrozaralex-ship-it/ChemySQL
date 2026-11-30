@@ -632,6 +632,132 @@ class TestAPISecurity(unittest.TestCase):
         self.assertIn({"alumno", "profesor"}, ck_bcnf)
         self.assertEqual(norm_meta["empleado_habilidades"]["highest_nf"], "BCNF")
 
+    def test_project_subfolder_bundle_save_and_clone(self) -> None:
+        import base64
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DatabaseEngine(Path(tmp))
+            contract = SpanishNLPParser().parse_text_to_schema(
+                "Clientes con nombre y email realizan pedidos con total",
+                db_name="tienda_v1",
+                preserve_db_name=True,
+            )
+            eng.deploy_schema(contract, populate_mock_data=True, mock_rows_per_table=3)
+            # PNG mínimo válido de 1x1 píxel en Base64
+            tiny_png_b64 = (
+                "data:image/png;base64,"
+                + base64.b64encode(
+                    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+                    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+                ).decode("ascii")
+            )
+            saved = eng.save_project_bundle(
+                contract=contract,
+                active_sql_script="SELECT * FROM clientes;",
+                chen_png_base64=tiny_png_b64,
+                er_png_base64=tiny_png_b64,
+            )
+            proj_dir = Path(saved["project_dir"])
+            self.assertEqual(proj_dir.name, "tienda_v1")
+            for fname in (
+                "tienda_v1.db",
+                "tienda_v1.chemysql",
+                "tienda_v1.mysql",
+                "tienda_v1.sql",
+                "tienda_v1_script.sql",
+                "tienda_v1_chen.png",
+                "tienda_v1_er.png",
+            ):
+                self.assertTrue((proj_dir / fname).exists(), f"Falta {fname} en {proj_dir}")
+
+            # Clonar proyecto a versión independiente
+            cloned = eng.clone_project("tienda_v1")
+            self.assertTrue(cloned["cloned"])
+            self.assertEqual(cloned["db_name"], "tienda_v2")
+            v2_dir = Path(cloned["project_dir"])
+            self.assertTrue((v2_dir / "tienda_v2.db").exists())
+            self.assertTrue((v2_dir / "tienda_v2.chemysql").exists())
+
+            # Crear tabla exclusiva en tienda_v2 no afecta a tienda_v1
+            eng.execute_query("tienda_v2", "CREATE TABLE cupones (id INTEGER PRIMARY KEY, codigo VARCHAR(20));")
+            c_v1 = eng.load_or_introspect_schema("tienda_v1")
+            c_v2 = eng.load_or_introspect_schema("tienda_v2")
+            self.assertNotIn("cupones", {t.name for t in c_v1.tables})
+            self.assertIn("cupones", {t.name for t in c_v2.tables})
+
+    def test_sql_db_switch_confirmation_stay_vs_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DatabaseEngine(Path(tmp))
+            # Crear proyecto original con tabla socios
+            eng.execute_query("club_v1", "CREATE TABLE socios (id INTEGER PRIMARY KEY, nombre VARCHAR(50));")
+            # En nuevo proyecto club_v2, ejecutar un script copiado con CREATE DATABASE club_v1; USE club_v1;
+            script = "CREATE DATABASE club_v1;\nUSE club_v1;\nCREATE TABLE socios (id INTEGER PRIMARY KEY, nombre VARCHAR(50));"
+            res_confirm = eng.execute_query("club_v2", script)
+            self.assertTrue(res_confirm.get("requires_db_switch_confirm"))
+            self.assertEqual(res_confirm["current_db"], "club_v2")
+            self.assertEqual(res_confirm["target_db"], "club_v1")
+            self.assertTrue(res_confirm["target_exists"])
+
+            # Opción B -> "stay": ejecuta aislado en club_v2 sin error "table socios already exists"
+            res_stay = eng.execute_query("club_v2", script, allow_db_switch="stay")
+            self.assertEqual(res_stay["active_db_name"], "club_v2")
+            self.assertIsNone(res_stay["switched_db"])
+            self.assertIn("socios", {t["name"] for t in res_stay["schema_contract"]["tables"]})
+
+    def test_nlp_v18_strict_custom_attrs_compact_check_in_reflexive_and_pk_no_parens(self) -> None:
+        parser = SpanishNLPParser()
+
+        # 1. Modo Estricto + atributos personalizados + relación reflexiva
+        c_strict = parser.parse_text_to_schema(
+            "Gestionar empleados con licencia, aforo y bio donde un empleado supervisa a otros empleados.",
+            db_name="mi_empresa_custom",
+            strict_mode=True,
+            preserve_db_name=True,
+        )
+        self.assertEqual(c_strict.db_name, "mi_empresa_custom")
+        t_emp = next(t for t in c_strict.tables if t.name == "empleados")
+        col_map = {c.name: c for c in t_emp.columns}
+        self.assertIn("licencia", col_map)
+        self.assertIn("aforo", col_map)
+        self.assertEqual(col_map["aforo"].data_type, "INTEGER")
+        self.assertEqual(col_map["bio"].data_type, "TEXT")
+        self.assertIn("jefe_id", col_map)
+        self.assertTrue(col_map["jefe_id"].is_fk)
+        self.assertEqual(col_map["jefe_id"].fk_target_table, "empleados")
+        # En modo estricto no debe añadir columnas de plantilla no mencionadas como 'salario' o 'cargo'
+        self.assertNotIn("salario", col_map)
+
+        # 2. Notación relacional compacta tipo libro de texto
+        compact_txt = (
+            "SOCIO(num_socio INT PK, dni CHAR(9) UNIQUE NOT NULL, nombre VARCHAR(40) NOT NULL)\n"
+            "RESERVA(cod_res INT PK, num_socio INT FK -> SOCIO(num_socio) ON DELETE CASCADE, estado VARCHAR(15) CHECK (estado IN ('activa', 'cancelada')))"
+        )
+        c_compact = parser.parse_text_to_schema(compact_txt, db_name="club_compacto", preserve_db_name=True)
+        self.assertEqual(c_compact.db_name, "club_compacto")
+        self.assertEqual([t.name for t in c_compact.tables], ["SOCIO", "RESERVA"])
+        self.assertEqual(len(c_compact.relations), 1)
+        self.assertEqual(c_compact.relations[0].on_delete, "CASCADE")
+
+        # 3. Modo estructurado: CHECK IN desde prosa + PK compuesta sin paréntesis
+        struct_txt = (
+            "Tabla PISTA:\n"
+            "cod_pista: CHAR(4) clave primaria.\n"
+            "cubierta: CHAR(1) con valores 'S' o 'N'.\n"
+            "Tabla HORARIO:\n"
+            "cod_pista: CHAR(4) clave foranea referencia a cod_pista de la tabla PISTA en cascada.\n"
+            "fecha: DATE obligatorio.\n"
+            "hora_inicio: TIME obligatorio.\n"
+            "La clave primaria esta formada por cod_pista, fecha y hora_inicio."
+        )
+        c_struct = parser.parse_text_to_schema(struct_txt, db_name="pistas_v2", preserve_db_name=True)
+        self.assertEqual(c_struct.db_name, "pistas_v2")
+        t_pista = next(t for t in c_struct.tables if t.name == "PISTA")
+        col_cub = next(c for c in t_pista.columns if c.name == "cubierta")
+        self.assertEqual(col_cub.check_constraint, "cubierta IN ('S', 'N')")
+        t_hor = next(t for t in c_struct.tables if t.name == "HORARIO")
+        self.assertEqual(t_hor.primary_key, ["cod_pista", "fecha", "hora_inicio"])
+        self.assertEqual(c_struct.relations[0].on_delete, "CASCADE")
+
 
 if __name__ == "__main__":
     unittest.main()

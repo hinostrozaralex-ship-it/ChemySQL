@@ -60,6 +60,15 @@
                 <span>Mock Data</span>
             </button>
 
+            <button id="btn-save-project-bundle" class="btn btn-secondary" type="button" title="Guardar carpeta completa del proyecto (.chemysql, .db, .mysql, .sql, _script.sql, Chen PNG y Lienzo ER PNG)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+                    <polyline points="17 21 17 13 7 13 7 21"></polyline>
+                    <polyline points="7 3 7 8 15 8"></polyline>
+                </svg>
+                <span>Guardar Proyecto</span>
+            </button>
+
             <button id="btn-approve-deploy" class="btn btn-primary" type="button" title="Validar consistencia, ejecutar DDL transaccional y guardar base de datos SQLite en disco">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <polyline points="20 6 9 17 4 12"></polyline>
@@ -125,6 +134,10 @@
                     <textarea id="nlp-prompt-input" class="nlp-textarea" rows="2" placeholder="Describe tu proyecto en español libre. Ejemplo: Necesito gestionar un taller mecánico donde los clientes traen varios vehículos, cada vehículo tiene reparaciones y en cada reparación se utilizan distintas piezas con un precio y stock."></textarea>
                     <div class="nlp-action-stack">
                         <input id="nlp-db-name-input" type="text" class="control-input" placeholder="nombre_proyecto_db" value="" title="Nombre del archivo .db de destino">
+                        <label class="nlp-strict-toggle" title="Modo Estricto: crea solo las columnas mencionadas explícitamente sin añadir columnas de plantilla">
+                            <input id="nlp-strict-mode-toggle" type="checkbox">
+                            <span id="nlp-strict-mode-label">Modo estricto (solo campos citados)</span>
+                        </label>
                         <button id="btn-run-nlp-inference" class="btn btn-accent" type="button">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
@@ -901,6 +914,33 @@
         </div>
     </div>
 
+    <!-- Modal de Confirmación de Aislamiento de Proyecto (CREATE DATABASE / USE) -->
+    <div id="db-switch-modal" class="modal-backdrop hidden" role="alertdialog" aria-modal="true" aria-labelledby="db-switch-title">
+        <div class="modal-card modal-shield" style="max-width:520px;">
+            <div class="shield-header">
+                <div class="shield-icon" aria-hidden="true" style="background:rgba(56,189,248,0.14); color:#38bdf8;">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+                        <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+                        <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+                    </svg>
+                </div>
+                <div>
+                    <h2 id="db-switch-title" class="shield-title">Aislamiento de Proyecto SQL</h2>
+                    <p id="db-switch-subtitle" class="shield-subtitle">El script contiene CREATE DATABASE o USE apuntando a otro proyecto</p>
+                </div>
+            </div>
+            <div class="shield-body">
+                <p id="db-switch-message" class="shield-reason"></p>
+            </div>
+            <div class="shield-footer" style="flex-wrap:wrap; gap:8px;">
+                <button id="btn-cancel-db-switch" class="btn btn-secondary" type="button">Cancelar</button>
+                <button id="btn-db-switch-stay" class="btn btn-primary" type="button">Ejecutar en el proyecto actual</button>
+                <button id="btn-db-switch-go" class="btn btn-secondary" type="button">Abrir / crear el otro proyecto</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Contenedor de Notificaciones Toast -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
@@ -928,15 +968,15 @@
             <span class="statusbar-sep"></span>
             <button id="btn-lang-toggle" class="statusbar-btn" type="button" title="Cambiar idioma / Switch language">ES · EN</button>
             <span class="statusbar-sep"></span>
-            <span class="statusbar-item">ChemySQL v1.7.0</span>
+            <span class="statusbar-item">ChemySQL v1.8.0</span>
         </div>
     </footer>
 
     <!-- Módulos JavaScript -->
-    <script src="/er_canvas.js?v=27"></script>
-    <script src="/relational_diagram.js?v=27"></script>
-    <script src="/tutor_module.js?v=27"></script>
-    <script src="/sql_editor.js?v=27"></script>
-    <script type="module" src="/app.js?v=27"></script>
+    <script src="/er_canvas.js?v=28"></script>
+    <script src="/relational_diagram.js?v=28"></script>
+    <script src="/tutor_module.js?v=28"></script>
+    <script src="/sql_editor.js?v=28"></script>
+    <script type="module" src="/app.js?v=28"></script>
 </body>
 </html>

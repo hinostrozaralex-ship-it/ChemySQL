@@ -146,20 +146,61 @@ class DatabaseEngine:
             )
         return target
 
+    def _project_dir(self, db_name: str, ensure: bool = False) -> Path:
+        clean = to_snake_case(db_name) or "proyecto_chemysql"
+        proj_dir = self.workspaces_dir / clean
+        if ensure:
+            proj_dir.mkdir(parents=True, exist_ok=True)
+        return proj_dir
+
+    def _is_legacy_flat(self, clean: str) -> bool:
+        flat_db = self.workspaces_dir / f"{clean}.db"
+        sub_db = self.workspaces_dir / clean / f"{clean}.db"
+        return flat_db.exists() and not sub_db.exists()
+
     def _db_path(self, db_name: str) -> Path:
         clean = to_snake_case(db_name) or "proyecto_chemysql"
-        return self.workspaces_dir / f"{clean}.db"
+        if self._is_legacy_flat(clean):
+            return self.workspaces_dir / f"{clean}.db"
+        return self._project_dir(clean, ensure=True) / f"{clean}.db"
 
     def _meta_path(self, db_name: str) -> Path:
         clean = to_snake_case(db_name) or "proyecto_chemysql"
-        return self.workspaces_dir / f"{clean}.schema.json"
+        sub_meta = self.workspaces_dir / clean / f"{clean}.schema.json"
+        flat_meta = self.workspaces_dir / f"{clean}.schema.json"
+        if not sub_meta.exists() and flat_meta.exists() and self._is_legacy_flat(clean):
+            return flat_meta
+        return self._project_dir(clean, ensure=True) / f"{clean}.schema.json"
 
     def _history_path(self, db_name: str) -> Path:
         clean = to_snake_case(db_name) or "proyecto_chemysql"
-        return self.workspaces_dir / f"{clean}.history.json"
+        sub_hist = self.workspaces_dir / clean / f"{clean}.history.json"
+        flat_hist = self.workspaces_dir / f"{clean}.history.json"
+        if not sub_hist.exists() and flat_hist.exists() and self._is_legacy_flat(clean):
+            return flat_hist
+        return self._project_dir(clean, ensure=True) / f"{clean}.history.json"
+
+    def _discover_db_files(self) -> List[Tuple[str, Path]]:
+        """Descubre proyectos tanto en subcarpetas (<dir>/<proj>/<proj>.db) como legacy planos (<dir>/<proj>.db)."""
+        found: Dict[str, Path] = {}
+        for sub in sorted(self.workspaces_dir.iterdir()):
+            if not sub.is_dir() or sub.name.lower() == "backups":
+                continue
+            expected = sub / f"{sub.name}.db"
+            if expected.exists():
+                found[sub.name] = expected
+                continue
+            sub_dbs = sorted(sub.glob("*.db"))
+            if sub_dbs:
+                found[sub_dbs[0].stem] = sub_dbs[0]
+        for db_file in sorted(self.workspaces_dir.glob("*.db")):
+            if db_file.stem not in found:
+                found[db_file.stem] = db_file
+        return sorted(found.items(), key=lambda x: x[0])
 
     @contextmanager
     def _connect(self, db_file: Path) -> Iterator[sqlite3.Connection]:
+        db_file.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_file)
         try:
             yield conn
@@ -175,8 +216,6 @@ class DatabaseEngine:
                 "cada vehículo tiene reparaciones y en cada reparación se utilizan distintas piezas con un precio y stock."
             )
             contract = self.nlp.parse_text_to_schema(prompt_taller, db_name="taller_mecanico")
-            # Añadir intencionalmente una columna telefono_2 en clientes o dejar índices listos para que el usuario
-            # vea tanto tablas desplegadas con datos reales como sugerencias activas del auditor.
             self.auditor.audit_schema(contract)
             self.deploy_schema(contract, populate_mock_data=True, mock_rows_per_table=12)
 
@@ -191,10 +230,9 @@ class DatabaseEngine:
             self.deploy_schema(contract_b, populate_mock_data=True, mock_rows_per_table=10)
 
     def list_databases(self) -> List[Dict[str, Any]]:
-        """Lista todas las bases de datos .db disponibles en workspaces/ con sus estadísticas."""
+        """Lista todas las bases de datos .db disponibles en workspaces/ (subcarpetas y legacy) con sus estadísticas."""
         items: List[Dict[str, Any]] = []
-        for db_file in sorted(self.workspaces_dir.glob("*.db")):
-            db_name = db_file.stem
+        for db_name, db_file in self._discover_db_files():
             contract = self.load_or_introspect_schema(db_name)
             total_rows = 0
             try:
@@ -210,6 +248,7 @@ class DatabaseEngine:
             except sqlite3.Error:
                 pass
 
+            proj_dir = self._project_dir(db_name, ensure=False)
             items.append(
                 {
                     "db_name": db_name,
@@ -222,6 +261,8 @@ class DatabaseEngine:
                     "version": contract.version,
                     "updated_at": contract.updated_at,
                     "size_kb": round(db_file.stat().st_size / 1024, 1),
+                    "project_dir": str(db_file.parent),
+                    "has_bundle": (proj_dir / f"{db_name}.chemysql").exists(),
                 }
             )
         return items
@@ -539,10 +580,15 @@ class DatabaseEngine:
         if populate_mock_data:
             mock_summary = self.generate_mock_data(clean_db, rows_per_table=mock_rows_per_table)
 
+        # Sincronizar automáticamente la carpeta del proyecto (.chemysql, .mysql, .sql)
+        bundle_info = self.save_project_bundle(contract)
+
         return {
             "requires_migration_confirmation": False,
             "db_name": clean_db,
             "db_path": str(db_file),
+            "project_dir": bundle_info["project_dir"],
+            "saved_files": bundle_info["files"],
             "backup_path": backup_path,
             "version": contract.version,
             "schema_contract": contract.model_dump(),
@@ -612,11 +658,12 @@ class DatabaseEngine:
         self,
         contract: MasterSchemaContract,
         include_data: bool = True,
+        active_sql_script: str = "",
     ) -> Dict[str, Any]:
         """
         Empaqueta el proyecto completo en formato portable .chemysql (JSON):
         incluye el Contrato Maestro (con posiciones ER, Chen/Paso a Tablas, verbos, reglas y notas),
-        el historial completo de migraciones y opcionalmente la base SQLite .db embebida en Base64.
+        el script activo del editor, el historial completo de migraciones y opcionalmente la base SQLite .db embebida en Base64.
         """
         from backend import APP_VERSION
 
@@ -641,6 +688,7 @@ class DatabaseEngine:
             "app_version": APP_VERSION,
             "exported_at": datetime.now().isoformat(timespec="seconds"),
             "schema_contract": contract.model_dump(),
+            "active_sql_script": active_sql_script or "",
             "history": raw_history,
             "sqlite_db_base64": sqlite_b64,
         }
@@ -650,6 +698,167 @@ class DatabaseEngine:
             "mime_type": "application/json;charset=utf-8",
             "content": content,
             "has_embedded_db": sqlite_b64 is not None,
+        }
+
+    def _decode_png_base64(self, data_url_or_b64: Optional[str]) -> Optional[bytes]:
+        if not data_url_or_b64 or not isinstance(data_url_or_b64, str):
+            return None
+        raw = data_url_or_b64.strip()
+        if not raw:
+            return None
+        if "," in raw and raw.lower().startswith("data:"):
+            raw = raw.split(",", 1)[1]
+        try:
+            return base64.b64decode(raw)
+        except Exception:
+            return None
+
+    def save_project_bundle(
+        self,
+        contract: MasterSchemaContract,
+        active_sql_script: str = "",
+        chen_png_base64: Optional[str] = None,
+        er_png_base64: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Guarda y mantiene actualizada la carpeta dedicada del proyecto (<workspaces_dir>/<proyecto>/):
+        - <proyecto>.chemysql (paquete portable completo con esquema, maquetación, historial, script y .db embebido)
+        - <proyecto>.schema.json (contrato interno)
+        - <proyecto>.mysql (DDL MySQL completo)
+        - <proyecto>.sql (DDL SQLite/estándar completo)
+        - <proyecto>_script.sql (script activo del Editor SQL si no está vacío)
+        - <proyecto>_chen.png (diagrama Conceptual Chen en PNG si se proporciona)
+        - <proyecto>_er.png (diagrama del Lienzo ER en PNG si se proporciona)
+        Si el proyecto existía en formato plano legacy, lo migra de forma transparente a su carpeta propia.
+        """
+        clean = to_snake_case(contract.db_name) or "proyecto_chemysql"
+        contract.db_name = clean
+        proj_dir = self._project_dir(clean, ensure=True)
+
+        # Migración transparente de archivos legacy planos a la carpeta del proyecto
+        for ext in (".db", ".schema.json", ".history.json"):
+            legacy_file = self.workspaces_dir / f"{clean}{ext}"
+            target_file = proj_dir / f"{clean}{ext}"
+            if legacy_file.exists() and not target_file.exists():
+                try:
+                    shutil.move(str(legacy_file), str(target_file))
+                except Exception:
+                    shutil.copy2(legacy_file, target_file)
+
+        contract.updated_at = datetime.now().isoformat(timespec="seconds")
+        saved_files: List[str] = []
+
+        # 1. Contrato interno (.schema.json)
+        meta_path = proj_dir / f"{clean}.schema.json"
+        meta_path.write_text(
+            json.dumps(contract.model_dump(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        # 2. Paquete portable completo .chemysql (compatible con Abrir .chemysql)
+        portable = self.export_project_bundle(
+            contract=contract,
+            include_data=True,
+            active_sql_script=active_sql_script,
+        )
+        chemysql_path = proj_dir / f"{clean}.chemysql"
+        chemysql_path.write_text(portable["content"], encoding="utf-8")
+        saved_files.append(chemysql_path.name)
+
+        # 3. Script DDL MySQL (.mysql)
+        mysql_ddl = self.transpiler.transpile_ddl(contract, "mysql")["full_sql"]
+        mysql_path = proj_dir / f"{clean}.mysql"
+        mysql_path.write_text(mysql_ddl, encoding="utf-8")
+        saved_files.append(mysql_path.name)
+
+        # 4. Script DDL SQL estándar/SQLite (.sql)
+        sql_ddl = self.transpiler.transpile_ddl(contract, "sqlite")["full_sql"]
+        sql_path = proj_dir / f"{clean}.sql"
+        sql_path.write_text(sql_ddl, encoding="utf-8")
+        saved_files.append(sql_path.name)
+
+        # 5. Script activo del Editor SQL (_script.sql) si tiene contenido
+        if active_sql_script and active_sql_script.strip():
+            script_path = proj_dir / f"{clean}_script.sql"
+            script_path.write_text(active_sql_script, encoding="utf-8")
+            saved_files.append(script_path.name)
+
+        # 6. Diagrama Conceptual Chen (_chen.png)
+        chen_bytes = self._decode_png_base64(chen_png_base64)
+        if chen_bytes:
+            chen_path = proj_dir / f"{clean}_chen.png"
+            chen_path.write_bytes(chen_bytes)
+            saved_files.append(chen_path.name)
+
+        # 7. Lienzo ER (_er.png)
+        er_bytes = self._decode_png_base64(er_png_base64)
+        if er_bytes:
+            er_path = proj_dir / f"{clean}_er.png"
+            er_path.write_bytes(er_bytes)
+            saved_files.append(er_path.name)
+
+        return {
+            "saved": True,
+            "db_name": clean,
+            "project_dir": str(proj_dir),
+            "files": saved_files,
+            "updated_at": contract.updated_at,
+        }
+
+    def clone_project(
+        self,
+        source_db_name: str,
+        new_db_name: Optional[str] = None,
+        new_title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Crea una nueva versión 100% independiente de un proyecto en su propia carpeta (<nuevo_nombre>/)."""
+        src_clean = to_snake_case(source_db_name)
+        if not src_clean:
+            raise ValueError("Nombre de proyecto origen no válido.")
+        src_db = self._db_path(src_clean)
+        if not src_db.exists():
+            raise FileNotFoundError(f"El proyecto origen '{src_clean}' no existe.")
+
+        existing_names = {name for name, _ in self._discover_db_files()}
+
+        if new_db_name and to_snake_case(new_db_name):
+            base_target = to_snake_case(new_db_name)
+            target = base_target
+            suffix = 2
+            while target in existing_names or (self.workspaces_dir / target).exists():
+                target = f"{base_target}_v{suffix}"
+                suffix += 1
+        else:
+            base_stem = re.sub(r"_v\d+$", "", src_clean)
+            version_n = 2
+            target = f"{base_stem}_v{version_n}"
+            while target in existing_names or (self.workspaces_dir / target).exists():
+                version_n += 1
+                target = f"{base_stem}_v{version_n}"
+
+        source_contract = self.load_or_introspect_schema(src_clean)
+        cloned_contract = MasterSchemaContract.model_validate(source_contract.model_dump())
+        cloned_contract.db_name = target
+        cloned_contract.ddl_identifier = target
+        cloned_contract.title = (new_title or "").strip() or f"{source_contract.title} ({target.split('_')[-1].upper()})"
+        cloned_contract.version = 1
+        cloned_contract.is_deployed = True
+        cloned_contract.updated_at = datetime.now().isoformat(timespec="seconds")
+
+        target_dir = self._project_dir(target, ensure=True)
+        target_db = target_dir / f"{target}.db"
+        shutil.copy2(src_db, target_db)
+
+        bundle_info = self.save_project_bundle(cloned_contract)
+        return {
+            "cloned": True,
+            "source_db_name": src_clean,
+            "db_name": target,
+            "project_dir": bundle_info["project_dir"],
+            "files": bundle_info["files"],
+            "schema_contract": cloned_contract.model_dump(),
+            "ddl_previews": self.transpiler.build_all_ddl_previews(cloned_contract),
+            "databases": self.list_databases(),
         }
 
     def import_project_bundle(self, raw_content: str) -> Dict[str, Any]:
@@ -745,15 +954,21 @@ class DatabaseEngine:
             return []
 
     def delete_database(self, db_name: str) -> Dict[str, Any]:
-        """Elimina completamente un proyecto (.db, .schema.json y .history.json) de workspaces/."""
+        """Elimina completamente un proyecto (carpeta dedicada y/o archivos legacy planos) de workspaces/."""
         clean = to_snake_case(db_name)
         if not clean:
             raise ValueError("Nombre de base de datos no válido.")
         deleted_files: List[str] = []
-        for path in (self._db_path(clean), self._meta_path(clean), self._history_path(clean)):
-            if path.exists():
-                path.unlink()
-                deleted_files.append(path.name)
+        proj_dir = self.workspaces_dir / clean
+        if proj_dir.exists() and proj_dir.is_dir():
+            for child in proj_dir.iterdir():
+                deleted_files.append(f"{clean}/{child.name}")
+            shutil.rmtree(proj_dir)
+        for ext in (".db", ".schema.json", ".history.json"):
+            legacy_path = self.workspaces_dir / f"{clean}{ext}"
+            if legacy_path.exists():
+                legacy_path.unlink()
+                deleted_files.append(legacy_path.name)
         return {
             "deleted": True,
             "db_name": clean,
@@ -1608,21 +1823,52 @@ class DatabaseEngine:
         db_name: str,
         sql: str,
         confirmed_dangerous: bool = False,
+        allow_db_switch: Optional[Literal["stay", "switch"]] = None,
         page: int = 1,
         page_size: int = 100,
     ) -> Dict[str, Any]:
         """
         Ejecuta una consulta o script SQL multi-sentencia sobre el motor SQLite protegida por:
-        1. Compatibilidad clásica DBMS (CREATE DATABASE, USE, SHOW DATABASES, SHOW TABLES, DESCRIBE, DDL MySQL/PostgreSQL).
-        2. El Escudo Anti-Desastres (bloqueando UPDATE/DELETE sin WHERE y DROP/TRUNCATE con conteo exacto de impacto).
-        3. El Analizador Dinámico de EXPLAIN QUERY PLAN (detectando Full Table Scans y ofreciendo índice en 1 clic).
-        4. El Desglosador Lógico Paso a Paso del Modo Tutor y sincronización automática del Lienzo ER tras DDL.
+        1. Aislamiento de proyectos (Opción B: pregunta antes de cambiar/crear otra BD con CREATE DATABASE / USE).
+        2. Compatibilidad clásica DBMS (CREATE DATABASE, USE, SHOW DATABASES, SHOW TABLES, DESCRIBE, DDL MySQL/PostgreSQL).
+        3. El Escudo Anti-Desastres (bloqueando UPDATE/DELETE sin WHERE y DROP/TRUNCATE con conteo exacto de impacto).
+        4. El Analizador Dinámico de EXPLAIN QUERY PLAN (detectando Full Table Scans y ofreciendo índice en 1 clic).
+        5. El Desglosador Lógico Paso a Paso del Modo Tutor y sincronización automática del Lienzo ER + carpeta del proyecto tras DDL.
         """
         statements = split_sql_statements(sql)
         if not statements:
             raise ValueError("El editor SQL está vacío. Escribe una sentencia SQL válida para ejecutar.")
 
-        current_db = to_snake_case(db_name) or "proyecto_sgbd"
+        current_db = to_snake_case(db_name) or "proyecto_chemysql"
+
+        # 0. Aislamiento de proyectos: detectar CREATE DATABASE / USE apuntando a otra base de datos
+        if allow_db_switch is None:
+            for raw_stmt in statements:
+                m_cd = re.match(
+                    r"^CREATE\s+DATABASE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?",
+                    raw_stmt.strip(),
+                    flags=re.IGNORECASE,
+                )
+                m_us = re.match(
+                    r"^USE\s+[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?$",
+                    raw_stmt.strip(),
+                    flags=re.IGNORECASE,
+                )
+                target_raw = m_cd.group(1) if m_cd else (m_us.group(1) if m_us else None)
+                if target_raw:
+                    target_slug = to_snake_case(target_raw)
+                    if target_slug and target_slug != current_db:
+                        return {
+                            "blocked_by_shield": False,
+                            "requires_db_switch_confirm": True,
+                            "current_db": current_db,
+                            "target_db": target_slug,
+                            "target_exists": (
+                                (self.workspaces_dir / target_slug / f"{target_slug}.db").exists()
+                                or (self.workspaces_dir / f"{target_slug}.db").exists()
+                            ),
+                            "statement_type": "CREATE DATABASE" if m_cd else "USE",
+                        }
 
         # 1. Revisar cada sentencia con el Escudo Anti-Desastres antes de ejecutar
         if not confirmed_dangerous:
@@ -1726,6 +1972,11 @@ class DatabaseEngine:
                 )
                 if m_create_db:
                     new_db_slug = to_snake_case(m_create_db.group(1))
+                    if new_db_slug and new_db_slug != current_db and allow_db_switch == "stay":
+                        execution_log.append(
+                            f"Aislamiento de proyecto: se omitió 'CREATE DATABASE {new_db_slug}' y se continúa en '{current_db}'."
+                        )
+                        continue
                     get_tx_conn(new_db_slug)
                     current_db = new_db_slug
                     switched_db = new_db_slug
@@ -1741,6 +1992,11 @@ class DatabaseEngine:
                 )
                 if m_use_db:
                     target_db_slug = to_snake_case(m_use_db.group(1))
+                    if target_db_slug and target_db_slug != current_db and allow_db_switch == "stay":
+                        execution_log.append(
+                            f"Aislamiento de proyecto: se omitió 'USE {target_db_slug}' y se continúa en '{current_db}'."
+                        )
+                        continue
                     get_tx_conn(target_db_slug)
                     current_db = target_db_slug
                     switched_db = target_db_slug
@@ -1919,12 +2175,11 @@ class DatabaseEngine:
                             vw.description = old_v.description
 
             self.auditor.audit_schema(fresh_contract)
-            meta_file.write_text(
-                json.dumps(fresh_contract.model_dump(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            bundle_info = self.save_project_bundle(fresh_contract)
             result["schema_contract"] = fresh_contract.model_dump()
             result["ddl_previews"] = self.transpiler.build_all_ddl_previews(fresh_contract)
             result["databases"] = self.list_databases()
+            result["project_dir"] = bundle_info["project_dir"]
+            result["saved_files"] = bundle_info["files"]
 
         return result

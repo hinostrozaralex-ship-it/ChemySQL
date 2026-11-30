@@ -583,6 +583,7 @@ def infer_column_type(col_name: str) -> Dict[str, object]:
         "cantidad",
         "unidades",
         "capacidad",
+        "aforo",
         "edad",
         "anio",
         "kilometraje",
@@ -590,6 +591,15 @@ def infer_column_type(col_name: str) -> Dict[str, object]:
         "horas",
         "duracion",
         "plazas",
+        "asientos",
+        "ejemplares",
+        "piso",
+        "planta",
+        "nivel",
+        "orden",
+        "visitas",
+        "puntuacion",
+        "dorsal",
         "numero",
         "puntos",
     )
@@ -606,7 +616,23 @@ def infer_column_type(col_name: str) -> Dict[str, object]:
         }
 
     # 7. Calificaciones o decimales no monetarios
-    if "calificacion" in c or "nota" in c or "porcentaje" in c:
+    dec_tokens = (
+        "calificacion",
+        "nota",
+        "porcentaje",
+        "peso",
+        "altura",
+        "superficie",
+        "distancia",
+        "velocidad",
+        "temperatura",
+        "descuento",
+        "tasa",
+        "comision",
+        "latitud",
+        "longitud",
+    )
+    if any(tok in c for tok in dec_tokens):
         return {
             "data_type": "DECIMAL(5,2)",
             "length": None,
@@ -614,6 +640,17 @@ def infer_column_type(col_name: str) -> Dict[str, object]:
             "default_value": None,
             "is_unique": False,
             "tutor_explanation": f"'{c}' almacena un valor numérico con decimales controlados.",
+        }
+
+    # 7b. Textos largos adicionales
+    if any(tok in c for tok in ("bio", "resumen", "contenido", "detalle", "historial", "mensaje", "instruccion")):
+        return {
+            "data_type": "TEXT",
+            "length": None,
+            "nullable": True,
+            "default_value": None,
+            "is_unique": False,
+            "tutor_explanation": f"'{c}' almacena texto extenso de longitud variable (TEXT).",
         }
 
     # 8. Por defecto: cadena de texto acotada VARCHAR(150)
@@ -801,11 +838,28 @@ class SpanishNLPParser:
         "calificacion",
     }
 
+    ATTRIBUTE_STOPWORDS = {
+        "un", "una", "unos", "unas", "el", "la", "los", "las", "su", "sus", "de", "del",
+        "en", "por", "para", "con", "sin", "sobre", "entre", "hacia", "desde", "que",
+        "como", "donde", "cuando", "cual", "este", "esta", "estos", "estas", "ese", "esa",
+        "uno", "dos", "tres", "varios", "varias", "muchos", "muchas", "distintos", "distintas",
+        "multiples", "cada", "todo", "toda", "todos", "todas", "otro", "otra", "otros", "otras",
+        "mas", "menos", "muy", "tambien", "ademas", "solo", "solamente", "respectivo", "respectiva",
+        "the", "and", "for", "with", "from", "that", "this", "each", "many", "several", "multiple",
+        "their", "has", "have", "are", "was", "were", "can", "will", "not", "all", "any", "one",
+        "campo", "campos", "atributo", "atributos", "columna", "columnas", "dato", "datos",
+        "field", "fields", "attribute", "attributes", "column", "columns", "data",
+        "obligatorio", "obligatoria", "opcional", "unico", "unica", "nulo", "valor", "valores",
+        "required", "optional", "unique", "null", "value", "values", "default", "defecto",
+    }
+
     def parse_text_to_schema(
         self,
         text: str,
         db_name: Optional[str] = None,
         dialect: str = "sqlite",
+        strict_mode: bool = False,
+        preserve_db_name: bool = False,
     ) -> MasterSchemaContract:
         raw_text = (text or "").strip()
         if not raw_text:
@@ -814,14 +868,25 @@ class SpanishNLPParser:
                 "cada vehículo tiene reparaciones y en cada reparación se utilizan distintas piezas con un precio y stock."
             )
 
-        # Modo 1 (Prioritario): Especificación Estructurada Explícita (Tabla <NOMBRE> + columnas tipadas)
+        # Modo 1a (Prioritario): Notación relacional compacta TABLA(col1 PK, col2 VARCHAR(50), ...)
+        if self._is_compact_relational_spec(raw_text):
+            return self._parse_compact_relational_spec(
+                raw_text, db_name=db_name, dialect=dialect, preserve_db_name=preserve_db_name
+            )
+
+        # Modo 1b (Prioritario): Especificación Estructurada Explícita (Tabla <NOMBRE> + columnas tipadas)
         if self._is_structured_spec(raw_text):
-            return self._parse_structured_specification(raw_text, db_name=db_name, dialect=dialect)
+            return self._parse_structured_specification(
+                raw_text, db_name=db_name, dialect=dialect, preserve_db_name=preserve_db_name
+            )
 
         norm_text = strip_accents(raw_text.lower())
 
         # 1. Detectar título y nombre de base de datos según el dominio mencionado
         inferred_db_name, inferred_title = self._infer_project_identity(raw_text, norm_text, db_name)
+        if preserve_db_name and db_name and to_snake_case(db_name):
+            inferred_db_name = to_snake_case(db_name)
+            inferred_title = inferred_db_name.replace("_", " ").title()
 
         # 2. Detectar entidades mencionadas en el texto
         detected_entities = self._detect_entities(norm_text)
@@ -834,7 +899,7 @@ class SpanishNLPParser:
             norm_text, detected_entities
         )
 
-        # 4. Construir tablas iniciales con su PK subrogada y columnas combinadas (explícitas + dominio)
+        # 4. Construir tablas iniciales con su PK subrogada y columnas (Estricto vs. Enriquecido)
         tables_by_name: Dict[str, TableModel] = {}
         for idx, ent_name in enumerate(detected_entities):
             cols: List[ColumnModel] = [
@@ -842,31 +907,45 @@ class SpanishNLPParser:
             ]
             existing_col_names: Set[str] = {"id"}
 
-            # Añadir columnas base conocidas del dominio
-            for base_col, base_desc in ENTITY_DEFAULT_COLUMNS.get(ent_name, [
-                ("codigo", f"Código identificador de {to_singular(ent_name)}"),
-                ("nombre", f"Nombre o título de {to_singular(ent_name)}"),
-                ("descripcion", f"Descripción detallada de {to_singular(ent_name)}"),
-                ("fecha_registro", f"Fecha de alta de {to_singular(ent_name)}"),
-                ("activo", f"Estado activo de {to_singular(ent_name)}"),
-            ]):
-                if base_col not in existing_col_names:
-                    override_type = explicit_type_overrides.get((ent_name, base_col))
-                    cols.append(build_column(base_col, base_desc, force_type=override_type))
-                    existing_col_names.add(base_col)
-
-            # Añadir cualquier columna explícita pedida por el usuario en el texto
-            for exp_col in explicit_attrs.get(ent_name, []):
-                if exp_col not in existing_col_names:
-                    override_type = explicit_type_overrides.get((ent_name, exp_col))
-                    cols.append(
-                        build_column(
-                            exp_col,
-                            f"Atributo '{exp_col}' especificado en el requerimiento",
-                            force_type=override_type,
+            if strict_mode:
+                for exp_col in explicit_attrs.get(ent_name, []):
+                    if exp_col not in existing_col_names:
+                        override_type = explicit_type_overrides.get((ent_name, exp_col))
+                        cols.append(
+                            build_column(
+                                exp_col,
+                                f"Atributo explícito '{exp_col}' de {to_singular(ent_name)}",
+                                force_type=override_type,
+                            )
                         )
-                    )
-                    existing_col_names.add(exp_col)
+                        existing_col_names.add(exp_col)
+                if len(cols) == 1:
+                    cols.append(build_column("nombre", f"Nombre de {to_singular(ent_name)}"))
+                    existing_col_names.add("nombre")
+            else:
+                for base_col, base_desc in ENTITY_DEFAULT_COLUMNS.get(ent_name, [
+                    ("codigo", f"Código identificador de {to_singular(ent_name)}"),
+                    ("nombre", f"Nombre o título de {to_singular(ent_name)}"),
+                    ("descripcion", f"Descripción detallada de {to_singular(ent_name)}"),
+                    ("fecha_registro", f"Fecha de alta de {to_singular(ent_name)}"),
+                    ("activo", f"Estado activo de {to_singular(ent_name)}"),
+                ]):
+                    if base_col not in existing_col_names:
+                        override_type = explicit_type_overrides.get((ent_name, base_col))
+                        cols.append(build_column(base_col, base_desc, force_type=override_type))
+                        existing_col_names.add(base_col)
+
+                for exp_col in explicit_attrs.get(ent_name, []):
+                    if exp_col not in existing_col_names:
+                        override_type = explicit_type_overrides.get((ent_name, exp_col))
+                        cols.append(
+                            build_column(
+                                exp_col,
+                                f"Atributo '{exp_col}' especificado en el requerimiento",
+                                force_type=override_type,
+                            )
+                        )
+                        existing_col_names.add(exp_col)
 
             is_hist = ent_name in HISTORICAL_KEYWORDS or to_singular(ent_name) in HISTORICAL_KEYWORDS
             col_grid_x = 70.0 + (idx % 3) * 350.0
@@ -1118,39 +1197,32 @@ class SpanishNLPParser:
         if not entities:
             return attrs_by_entity, type_overrides
 
-        # Buscar cláusulas "ENTIDAD ... con ATRIBUTO1, ATRIBUTO2 y ATRIBUTO3"
+        # Buscar cláusulas "ENTIDAD ... con/tiene/campos/atributos/with/having ATRIBUTO1, ATRIBUTO2 y ATRIBUTO3"
         all_entity_tokens = set(entities) | {to_singular(e) for e in entities}
         for ent in entities:
             sing = to_singular(ent)
             other_entities = [o for o in all_entity_tokens if o not in (ent, sing)]
             other_ent_regex = rf"\b(?:{'|'.join(re.escape(o) for o in other_entities)})\b" if other_entities else r"$"
-            pattern = rf"\b(?:{ent}|{sing})\b\s+(?:con|tiene|incluyendo|atributos|campos)\s+([^.;]+)"
+            pattern = rf"\b(?:{ent}|{sing})\b\s+(?:con|tiene|tienen|incluyendo|atributos|campos|with|having|has|have|fields|columns)\s+([^.;]+)"
             for m in re.finditer(pattern, norm_text):
                 segment = m.group(1)
-                # Cortar si aparece otra entidad o verbo relacional
                 segment = re.split(
-                    rf"(?:\b(?:donde|cada|que\s+se\s+relaciona|relacionado|y\s+cada|y\s+los|y\s+las|agendan|realizan|traen|tienen|atendidas|atendidos)\b|{other_ent_regex})",
+                    rf"(?:\b(?:donde|cada|que\s+se\s+relaciona|relacionado|pertenece|supervisa|y\s+cada|y\s+los|y\s+las|agendan|realizan|traen|tienen|atendidas|atendidos|where|each|belongs|supervises)\b|{other_ent_regex})",
                     segment,
                 )[0]
-                tokens = re.findall(r"\b([a-z][a-z0-9_]{2,25})\b", segment)
+                tokens = re.findall(r"\b([a-z][a-z0-9_]{2,28})\b", segment)
                 for idx, tok in enumerate(tokens):
-                    if tok in ("un", "una", "unos", "unas", "el", "la", "los", "las", "su", "sus", "tipo", "en"):
+                    if tok in self.ATTRIBUTE_STOPWORDS or tok in self.STOPWORDS_ENTITIES:
                         continue
-                    if tok in ("float", "real", "text", "varchar", "integer", "decimal", "date"):
-                        # Si el token anterior era un atributo, aplica override de tipo (útil para probar el auditor)
+                    if tok in ("float", "real", "text", "varchar", "integer", "int", "decimal", "numeric", "date", "datetime", "boolean", "char"):
                         if attrs_by_entity[ent]:
                             prev_attr = attrs_by_entity[ent][-1]
                             type_overrides[(ent, prev_attr)] = tok.upper()
                         continue
-                    if tok in entities or to_plural(tok) in entities:
+                    if tok in entities or to_plural(tok) in entities or tok in all_entity_tokens:
                         continue
-                    if (
-                        tok in self.KNOWN_ATTRIBUTE_WORDS
-                        or re.match(r"^[a-z]+_[0-9]+$", tok)
-                        or tok.startswith(("fecha_", "precio_", "coste_", "telefono", "direccion", "lista_"))
-                    ):
-                        if tok not in attrs_by_entity[ent]:
-                            attrs_by_entity[ent].append(tok)
+                    if tok not in attrs_by_entity[ent]:
+                        attrs_by_entity[ent].append(tok)
 
         # Detectar patrones explícitos de prueba de 1FN como telefono_1, telefono_2 en cualquier parte del texto
         numbered_cols = re.findall(r"\b([a-z]+_[123])\b", norm_text)
@@ -1171,7 +1243,16 @@ class SpanishNLPParser:
     ) -> None:
         connected_pairs: Set[Tuple[str, str]] = set()
 
-        def add_1n_relation(parent_table: str, child_table: str, explanation: str, on_delete: str = "RESTRICT") -> None:
+        default_on_delete = "CASCADE" if re.search(r"\b(?:en\s+cascada|on\s+delete\s+cascade|borrado\s+en\s+cascada)\b", norm_text) else "RESTRICT"
+
+        def add_1n_relation(
+            parent_table: str,
+            child_table: str,
+            explanation: str,
+            on_delete: Optional[str] = None,
+            cardinality: str = "1:N",
+        ) -> None:
+            effective_on_delete = on_delete or default_on_delete
             if parent_table == child_table:
                 return
             pair = tuple(sorted([parent_table, child_table]))
@@ -1189,7 +1270,8 @@ class SpanishNLPParser:
                     fk_target_table=parent_table,
                     fk_target_column="id",
                 )
-                # Insertar después de la PK 'id'
+                if cardinality == "1:1":
+                    fk_col.is_unique = True
                 insert_pos = 1
                 while insert_pos < len(child_tbl.columns) and child_tbl.columns[insert_pos].is_fk:
                     insert_pos += 1
@@ -1203,15 +1285,68 @@ class SpanishNLPParser:
                     source_column=fk_col_name,
                     target_table=parent_table,
                     target_column="id",
-                    cardinality="1:N",
-                    on_delete=on_delete,  # type: ignore[arg-type]
+                    cardinality=cardinality,  # type: ignore[arg-type]
+                    on_delete=effective_on_delete,  # type: ignore[arg-type]
                     on_update="CASCADE",
                     tutor_explanation=(
-                        f"{explanation}. En una relación 1:N (Uno a Muchos), la clave foránea "
-                        f"'{fk_col_name}' siempre se coloca en la tabla del lado 'Muchos' ('{child_table}')."
+                        f"{explanation}. En una relación {cardinality}, la clave foránea "
+                        f"'{fk_col_name}' se coloca en '{child_table}'"
+                        + (" con restricción UNIQUE para garantizar 1:1." if cardinality == "1:1" else ".")
                     ),
                 )
             )
+
+        def add_reflexive_relation(table_name: str, fk_col_name: str, explanation: str) -> None:
+            tbl = tables_by_name[table_name]
+            if any(c.name == fk_col_name for c in tbl.columns):
+                return
+            fk_col = build_column(
+                fk_col_name,
+                description=f"Autorreferencia jerárquica hacia {table_name}.id",
+                is_fk=True,
+                fk_target_table=table_name,
+                fk_target_column="id",
+            )
+            fk_col.nullable = True
+            tbl.columns.insert(1, fk_col)
+            relations.append(
+                RelationModel(
+                    id=f"rel_{table_name}_{fk_col_name}_self",
+                    source_table=table_name,
+                    source_column=fk_col_name,
+                    target_table=table_name,
+                    target_column="id",
+                    cardinality="1:N",
+                    on_delete="SET NULL",
+                    on_update="CASCADE",
+                    tutor_explanation=f"{explanation} (relación reflexiva nullable '{fk_col_name}' -> '{table_name}.id').",
+                )
+            )
+
+        for ent in entities:
+            if ent == "empleados" and re.search(r"\b(?:jefe|supervisor|supervisa|reporta|encargado|manager|reports\s+to)\b", norm_text):
+                add_reflexive_relation(ent, "jefe_id", "Jerarquía interna de supervisión entre empleados")
+            elif ent == "categorias" and re.search(r"\b(?:subcategoria|subcategorias|categoria\s+padre|parent\s+category|jerarquia)\b", norm_text):
+                add_reflexive_relation(ent, "categoria_padre_id", "Jerarquía de categorías y subcategorías")
+
+        for e1 in entities:
+            s1 = to_singular(e1)
+            for e2 in entities:
+                if e1 == e2:
+                    continue
+                s2 = to_singular(e2)
+                if (
+                    re.search(rf"\b(?:cada|un|una)\s+{s1}\s+(?:tiene|posee)\s+(?:un\s+unico|una\s+unica|un\s+solo|una\s+sola)\s+{s2}\b", norm_text)
+                    or re.search(rf"\b(?:1\s*:\s*1|uno\s+a\s+uno|one\s+to\s+one)\b[^.;]{{0,50}}\b(?:{e1}|{s1})\b[^.;]{{0,30}}\b(?:{e2}|{s2})\b", norm_text)
+                ):
+                    add_1n_relation(e1, e2, f"Relación 1:1 explícita entre '{e1}' y '{e2}'", cardinality="1:1")
+                    continue
+                if re.search(rf"\b(?:cada|each)\s+{s2}\s+(?:pertenece\s+a|depende\s+de|belongs\s+to)\s+(?:un|una|a|one)\s+{s1}\b", norm_text):
+                    add_1n_relation(e1, e2, f"Relación 1:N direccional: cada '{s2}' pertenece a un '{s1}'")
+                    continue
+                if re.search(rf"\b(?:un|una|cada|each|one)\s+{s1}\s+(?:tiene|posee|contiene|realiza|agrupa|has|owns|contains)\s+(?:varios|varias|muchos|muchas|multiples|many|several|multiple)\s+{e2}\b", norm_text):
+                    add_1n_relation(e1, e2, f"Relación 1:N direccional: un '{s1}' tiene múltiples '{e2}'")
+                    continue
 
         def add_nm_relation(left_table: str, right_table: str, explanation: str) -> None:
             if left_table == right_table:
@@ -1376,7 +1511,210 @@ class SpanishNLPParser:
             tbl.position_y = 20.0 + row_idx * y_gap
 
     # ==========================================================================
-    # MODO 1 (PRIORITARIO): ANALIZADOR DE ESPECIFICACIÓN ESTRUCTURADA EXPLÍCITA
+    # MODO 1A (PRIORITARIO): NOTACIÓN RELACIONAL COMPACTA — TABLA(col1 PK, ...)
+    # ==========================================================================
+
+    def _is_compact_relational_spec(self, raw_text: str) -> bool:
+        """Detecta notación relacional compacta tipo libro de texto: SOCIO(num_socio PK, dni CHAR(9) UNIQUE, nombre VARCHAR(30))."""
+        if re.search(r"(?:^|[\n.;:•\-]\s*)(?:\*\*)?(?:Tabla|Table)\s+[A-Za-z_]", raw_text, flags=re.IGNORECASE):
+            return False
+        if re.search(r"\bCREATE\s+TABLE\b", raw_text, flags=re.IGNORECASE):
+            return False
+        matches = 0
+        for line in raw_text.splitlines():
+            clean = line.strip().rstrip(";")
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.+)\)$", clean)
+            if not m:
+                continue
+            body = m.group(2)
+            if "," in body and re.search(
+                r"\b(?:PK|FK|PRIMARY\s+KEY|FOREIGN\s+KEY|UNIQUE|NOT\s+NULL|REFERENCES|INT|INTEGER|SMALLINT|BIGINT|VARCHAR|CHAR|DECIMAL|NUMERIC|DATE|TIME|DATETIME|BOOLEAN|TEXT|FLOAT)\b",
+                body,
+                flags=re.IGNORECASE,
+            ):
+                matches += 1
+        return matches >= 1
+
+    def _split_top_level_commas(self, text: str) -> List[str]:
+        parts: List[str] = []
+        buf: List[str] = []
+        depth = 0
+        in_quote = False
+        quote_ch = ""
+        for ch in text:
+            if in_quote:
+                buf.append(ch)
+                if ch == quote_ch:
+                    in_quote = False
+                continue
+            if ch in ("'", '"'):
+                in_quote = True
+                quote_ch = ch
+                buf.append(ch)
+            elif ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    parts.append(part)
+                buf = []
+            else:
+                buf.append(ch)
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    def _parse_compact_relational_spec(
+        self,
+        raw_text: str,
+        db_name: Optional[str] = None,
+        dialect: str = "sqlite",
+        preserve_db_name: bool = False,
+    ) -> MasterSchemaContract:
+        inferred_raw = self._extract_explicit_db_raw(raw_text)
+        inferred_db = to_snake_case(inferred_raw) if inferred_raw else None
+        ddl_ident: Optional[str] = None
+        if preserve_db_name and db_name and to_snake_case(db_name):
+            final_db_name = to_snake_case(db_name)
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", db_name.strip()):
+                ddl_ident = db_name.strip()
+        elif inferred_db:
+            final_db_name = inferred_db
+            ddl_ident = inferred_raw
+        elif db_name and to_snake_case(db_name) not in ("proyecto_chemysql", "proyecto_sgbd", "nuevo_proyecto"):
+            final_db_name = to_snake_case(db_name)
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", db_name.strip()):
+                ddl_ident = db_name.strip()
+        else:
+            final_db_name = to_snake_case(db_name or "esquema_relacional")
+        final_title = ddl_ident if (ddl_ident and "_" not in ddl_ident) else f"Base de Datos {final_db_name.replace('_', ' ').title()}"
+
+        tables: List[TableModel] = []
+        raw_relations_pending: List[Tuple[str, str, str, str, str]] = []
+        table_names_ci: Dict[str, str] = {}
+
+        for line in raw_text.splitlines():
+            clean = line.strip().rstrip(";")
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.+)\)$", clean)
+            if not m:
+                continue
+            t_name = m.group(1).strip()
+            body = m.group(2).strip()
+            table_names_ci[t_name.lower()] = t_name
+            table_names_ci[to_singular(t_name).lower()] = t_name
+            table_names_ci[to_plural(t_name).lower()] = t_name
+
+            cols: List[ColumnModel] = []
+            composite_pk: List[str] = []
+            for item in self._split_top_level_commas(body):
+                m_tpk = re.match(r"^(?:PRIMARY\s+KEY|PK)\s*\(([^)]+)\)$", item, flags=re.IGNORECASE)
+                if m_tpk:
+                    composite_pk = [c.strip().strip("`'\"") for c in m_tpk.group(1).split(",") if c.strip()]
+                    continue
+                m_col = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$", item)
+                if not m_col:
+                    continue
+                col_name = m_col.group(1).strip()
+                spec_rest = (m_col.group(2) or "").strip()
+                spec_norm = re.sub(r"\bPK\b", "PRIMARY KEY", spec_rest, flags=re.IGNORECASE)
+                spec_norm = re.sub(
+                    r"\bFK\s*(?:->|→)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\))?",
+                    lambda mm: f"FOREIGN KEY REFERENCES {mm.group(1)}({mm.group(2) or 'id'})",
+                    spec_norm,
+                    flags=re.IGNORECASE,
+                )
+                col_model, fk_info = self._parse_structured_column(col_name, spec_norm, t_name)
+                cols.append(col_model)
+                if fk_info:
+                    raw_relations_pending.append((t_name, col_name, fk_info[0], fk_info[1], fk_info[2]))
+
+            pk_list: List[str] = []
+            if composite_pk:
+                pk_set = {c.lower() for c in composite_pk}
+                for c in cols:
+                    if c.name.lower() in pk_set:
+                        c.is_pk = True
+                        c.nullable = False
+                        pk_list.append(c.name)
+            else:
+                pk_list = [c.name for c in cols if c.is_pk]
+
+            tables.append(
+                TableModel(
+                    name=t_name,
+                    description=f"Tabla {t_name} definida en notación relacional compacta.",
+                    is_associative=False,
+                    is_historical=to_snake_case(t_name) in HISTORICAL_KEYWORDS,
+                    primary_key=pk_list,
+                    columns=cols,
+                    indexes=[],
+                    tutor_explanation=f"Tabla '{t_name}' generada exactamente desde tu notación relacional compacta ({len(cols)} columnas).",
+                )
+            )
+
+        relations: List[RelationModel] = []
+        table_map = {t.name: t for t in tables}
+        for src_tbl, src_col, raw_tgt_tbl, raw_tgt_col, on_del in raw_relations_pending:
+            resolved_tgt_tbl = table_names_ci.get(raw_tgt_tbl.lower(), raw_tgt_tbl)
+            resolved_tgt_col = raw_tgt_col
+            if src_tbl in table_map:
+                col_obj = next((c for c in table_map[src_tbl].columns if c.name == src_col), None)
+                if col_obj:
+                    col_obj.fk_target_table = resolved_tgt_tbl
+                    col_obj.fk_target_column = resolved_tgt_col
+                    if resolved_tgt_tbl in table_map:
+                        tgt_col_obj = next(
+                            (tc for tc in table_map[resolved_tgt_tbl].columns if tc.name.lower() == resolved_tgt_col.lower()),
+                            None,
+                        )
+                        if tgt_col_obj:
+                            col_obj.fk_target_column = tgt_col_obj.name
+                            resolved_tgt_col = tgt_col_obj.name
+                            col_obj.data_type = tgt_col_obj.data_type
+                            col_obj.length = tgt_col_obj.length
+            relations.append(
+                RelationModel(
+                    id=f"rel_{src_tbl}_{src_col}_{resolved_tgt_tbl}",
+                    source_table=src_tbl,
+                    source_column=src_col,
+                    target_table=resolved_tgt_tbl,
+                    target_column=resolved_tgt_col,
+                    cardinality="1:N",
+                    on_delete=on_del,  # type: ignore[arg-type]
+                    on_update="CASCADE",
+                    tutor_explanation=f"Relación 1:N explícita ({on_del}): '{src_tbl}.{src_col}' -> '{resolved_tgt_tbl}.{resolved_tgt_col}'.",
+                )
+            )
+
+        self._layout_tables_cleanly(tables)
+        return MasterSchemaContract(
+            db_name=final_db_name,
+            ddl_identifier=ddl_ident,
+            title=final_title,
+            description=raw_text[:280] + ("..." if len(raw_text) > 280 else ""),
+            source_prompt=raw_text,
+            dialect=dialect,  # type: ignore[arg-type]
+            collation=self._extract_collation(raw_text),
+            is_deployed=False,
+            version=1,
+            updated_at=datetime.now().isoformat(timespec="seconds"),
+            tables=tables,
+            relations=relations,
+            audit_alerts=[],
+            tutor_metadata={
+                "parser_mode": "compact_relational",
+                "nlp_summary": f"Modo Notación Relacional Compacta: {len(tables)} tabla(s) ({', '.join(t.name for t in tables)}) generadas con fidelidad exacta.",
+                "detected_entities": [t.name for t in tables],
+            },
+        )
+
+    # ==========================================================================
+    # MODO 1B (PRIORITARIO): ANALIZADOR DE ESPECIFICACIÓN ESTRUCTURADA EXPLÍCITA
     # ==========================================================================
 
     def _is_structured_spec(self, raw_text: str) -> bool:
@@ -1404,13 +1742,17 @@ class SpanishNLPParser:
         raw_text: str,
         db_name: Optional[str] = None,
         dialect: str = "sqlite",
+        preserve_db_name: bool = False,
     ) -> MasterSchemaContract:
         # 1. Detectar nombre de base de datos y cotejamiento (collation)
-        # Si el texto declara explícitamente "base de datos llamada <nombre>", tiene prioridad absoluta.
         inferred_raw = self._extract_explicit_db_raw(raw_text)
         inferred_db = to_snake_case(inferred_raw) if inferred_raw else None
         ddl_ident: Optional[str] = None
-        if inferred_db:
+        if preserve_db_name and db_name and to_snake_case(db_name):
+            final_db_name = to_snake_case(db_name)
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", db_name.strip()):
+                ddl_ident = db_name.strip()
+        elif inferred_db:
             final_db_name = inferred_db
             ddl_ident = inferred_raw
         elif db_name and to_snake_case(db_name) not in ("proyecto_chemysql", "proyecto_sgbd", "nuevo_proyecto"):
@@ -1435,7 +1777,7 @@ class SpanishNLPParser:
         matches = list(header_pattern.finditer(raw_text))
 
         tables: List[TableModel] = []
-        raw_relations_pending: List[Tuple[str, str, str, str]] = []
+        raw_relations_pending: List[Tuple[str, str, str, str, str]] = []
         table_names_ci: Dict[str, str] = {}
 
         for idx, m in enumerate(matches):
@@ -1449,7 +1791,7 @@ class SpanishNLPParser:
             table_names_ci[to_singular(t_name).lower()] = t_name
             table_names_ci[to_plural(t_name).lower()] = t_name
 
-            # 3. Extraer declaración de clave primaria compuesta al cierre de la tabla si existe (ES / EN)
+            # 3. Extraer declaración de clave primaria compuesta al cierre de la tabla si existe (ES / EN, con o sin paréntesis)
             composite_pk_cols: List[str] = []
             m_comp_pk = re.search(
                 r"(?:(?:la\s+)?clave\s+primaria(?:\s+de\s+[A-Za-z0-9_]+)?\s+(?:es\s+una\s+)?(?:clave\s+primaria\s+)?compuesta|composite\s+primary\s+key)[^.(]*\(([^)]+)\)",
@@ -1462,13 +1804,19 @@ class SpanishNLPParser:
                     body_text,
                     flags=re.IGNORECASE,
                 )
+            if not m_comp_pk:
+                m_comp_pk = re.search(
+                    r"(?:(?:la\s+)?clave\s+primaria(?:\s+de\s+[A-Za-z0-9_]+)?\s+(?:est[aá]\s+)?(?:formada|compuesta)\s+por|primary\s+key\s+(?:consisting|composed)\s+of)\s+([A-Za-z0-9_,\s]+?)(?:\.|\n|$)",
+                    body_text,
+                    flags=re.IGNORECASE,
+                )
             if m_comp_pk:
+                raw_pk_group = re.sub(r"\s+(?:y|and)\s+", ",", m_comp_pk.group(1), flags=re.IGNORECASE)
                 composite_pk_cols = [
                     c.strip().strip("`'\"")
-                    for c in m_comp_pk.group(1).split(",")
+                    for c in raw_pk_group.split(",")
                     if c.strip()
                 ]
-                # Retirar la frase de clave primaria compuesta para que no se confunda con la última columna
                 body_for_cols = body_text[: m_comp_pk.start()].strip()
             else:
                 body_for_cols = body_text
@@ -1491,7 +1839,7 @@ class SpanishNLPParser:
                 col_model, fk_info = self._parse_structured_column(col_name, spec_text, t_name)
                 cols.append(col_model)
                 if fk_info:
-                    raw_relations_pending.append((t_name, col_name, fk_info[0], fk_info[1]))
+                    raw_relations_pending.append((t_name, col_name, fk_info[0], fk_info[1], fk_info[2]))
 
             # 5. Aplicar clave primaria compuesta si se declaró
             pk_list: List[str] = []
@@ -1529,12 +1877,10 @@ class SpanishNLPParser:
         # 6. Resolver y construir relaciones de claves foráneas en la dirección exacta declarada
         relations: List[RelationModel] = []
         table_map = {t.name: t for t in tables}
-        for src_tbl, src_col, raw_tgt_tbl, raw_tgt_col in raw_relations_pending:
+        for src_tbl, src_col, raw_tgt_tbl, raw_tgt_col, fk_on_delete in raw_relations_pending:
             resolved_tgt_tbl = table_names_ci.get(raw_tgt_tbl.lower(), raw_tgt_tbl)
             resolved_tgt_col = raw_tgt_col
 
-            # Actualizar fk_target_table con el nombre exacto de la tabla destino
-            # y heredar exactamente el mismo tipo de dato y longitud que la columna PK referenciada
             if src_tbl in table_map:
                 col_obj = next((c for c in table_map[src_tbl].columns if c.name == src_col), None)
                 if col_obj:
@@ -1572,10 +1918,10 @@ class SpanishNLPParser:
                     target_table=resolved_tgt_tbl,
                     target_column=resolved_tgt_col,
                     cardinality="1:N",
-                    on_delete="RESTRICT",
+                    on_delete=fk_on_delete,  # type: ignore[arg-type]
                     on_update="CASCADE",
                     tutor_explanation=(
-                        f"Relación 1:N explícita: '{src_tbl}.{src_col}' referencia a "
+                        f"Relación 1:N explícita ({fk_on_delete}): '{src_tbl}.{src_col}' referencia a "
                         f"'{resolved_tgt_tbl}.{resolved_tgt_col}'."
                     ),
                 )
@@ -1624,7 +1970,7 @@ class SpanishNLPParser:
 
     def _parse_structured_column(
         self, col_name: str, spec_text: str, table_name: str
-    ) -> Tuple[ColumnModel, Optional[Tuple[str, str]]]:
+    ) -> Tuple[ColumnModel, Optional[Tuple[str, str, str]]]:
         norm_spec = strip_accents(spec_text.lower())
 
         # 1. Tipo SQL y longitud/precisión
@@ -1693,17 +2039,15 @@ class SpanishNLPParser:
             if cand_def.lower() not in ("si", "no", "se", "el", "la", "un", "una"):
                 default_val = cand_def
 
-        # 5. Restricción CHECK (...)
+        # 5. Restricción CHECK (...) y valores enumerados en prosa ("valores 'S' o 'N'", "entre 'pendiente', 'pagado'")
         check_expr: Optional[str] = None
         m_chk_explicit = re.search(r"\bCHECK\s*\(([^)]+)\)", spec_text, flags=re.IGNORECASE)
         if m_chk_explicit:
             check_expr = m_chk_explicit.group(1).strip()
         else:
-            # Buscar expresiones de validación entre paréntesis como (cuota_mensual >= 0) o (num_horas <= 3, o num_horas BETWEEN 1 AND 3)
             for paren_m in re.finditer(r"\(([^()]{3,120})\)", spec_text):
                 inner = paren_m.group(1).strip()
                 if re.search(r"(?:>=|<=|<>|!=|>|<|\bBETWEEN\b|\bIN\s*\()", inner, flags=re.IGNORECASE):
-                    # Si ofrece dos alternativas separadas por ", o ", preferir la más completa (ej. BETWEEN)
                     parts_or = re.split(r",\s*o\s+", inner, flags=re.IGNORECASE)
                     if len(parts_or) > 1:
                         best = next((p.strip() for p in parts_or if "BETWEEN" in p.upper()), parts_or[0].strip())
@@ -1711,36 +2055,52 @@ class SpanishNLPParser:
                     else:
                         check_expr = inner
                     break
+        if not check_expr:
+            m_enum_clause = re.search(
+                r"\b(?:valores(?:\s+posibles|\s+permitidos)?|entre|solo|values|allowed\s+values)\s*:?\s*((?:'[^']+'(?:\s*(?:,|o|y|or|and)\s*)?){2,})",
+                spec_text,
+                flags=re.IGNORECASE,
+            )
+            if m_enum_clause:
+                literals = re.findall(r"'([^']+)'", m_enum_clause.group(1))
+                if len(literals) >= 2:
+                    quoted_vals = ", ".join(f"'{v}'" for v in literals)
+                    check_expr = f"{col_name} IN ({quoted_vals})"
 
-        # 6. Clave foránea (FOREIGN KEY -> tabla(columna)) (ES / EN)
+        # 6. Clave foránea (FOREIGN KEY -> tabla(columna)) + ON DELETE (ES / EN)
         is_fk = False
-        fk_info: Optional[Tuple[str, str]] = None
+        fk_info: Optional[Tuple[str, str, str]] = None
+        fk_on_delete = "RESTRICT"
+        if re.search(r"\b(?:on\s+delete\s+cascade|en\s+cascada|borrado\s+en\s+cascada)\b", norm_spec):
+            fk_on_delete = "CASCADE"
+        elif re.search(r"\b(?:on\s+delete\s+set\s+null|poner\s+a\s+null)\b", norm_spec):
+            fk_on_delete = "SET NULL"
+        elif re.search(r"\b(?:on\s+delete\s+restrict|on\s+delete\s+no\s+action)\b", norm_spec):
+            fk_on_delete = "RESTRICT"
+
         if re.search(r"\b(?:clave\s+foranea|foreign\s+key|referencia\s+a|apunta\s+a|references|referencing)\b", norm_spec):
             is_fk = True
-            # Patrón 1 (ES): "referencia a [la columna] cod_instalacion de [la] tabla INSTALACION"
             m_fk1 = re.search(
                 r"(?:referencia|apunta)\s+a\s+(?:(?:la\s+)?columna\s+|(?:el\s+)?campo\s+)?[`\"']?([a-zA-Z_][a-zA-Z0-9_]*)[`\"']?\s+de\s+(?:la\s+)?tabla\s+[`\"']?([a-zA-Z_][a-zA-Z0-9_]*)[`\"']?",
                 spec_text,
                 flags=re.IGNORECASE,
             )
-            # Patrón 2 (ES/EN): "REFERENCES PISTA(cod_pista)" o "tabla/table PISTA(cod_pista)"
             m_fk2 = re.search(
                 r"(?:REFERENCES|REFERENCING|tabla|table)\s+[`\"']?([a-zA-Z_][a-zA-Z0-9_]*)[`\"']?\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)",
                 spec_text,
                 flags=re.IGNORECASE,
             )
-            # Patrón 3 (EN): "referencing [column] cod_pista (?:of|in|from) [table] PISTA"
             m_fk3 = re.search(
                 r"(?:references|referencing)\s+(?:column\s+|field\s+)?[`\"']?([a-zA-Z_][a-zA-Z0-9_]*)[`\"']?\s+(?:of|in|from)\s+(?:table\s+)?[`\"']?([a-zA-Z_][a-zA-Z0-9_]*)[`\"']?",
                 spec_text,
                 flags=re.IGNORECASE,
             )
             if m_fk1:
-                fk_info = (m_fk1.group(2).strip(), m_fk1.group(1).strip())
+                fk_info = (m_fk1.group(2).strip(), m_fk1.group(1).strip(), fk_on_delete)
             elif m_fk2:
-                fk_info = (m_fk2.group(1).strip(), m_fk2.group(2).strip())
+                fk_info = (m_fk2.group(1).strip(), m_fk2.group(2).strip(), fk_on_delete)
             elif m_fk3:
-                fk_info = (m_fk3.group(2).strip(), m_fk3.group(1).strip())
+                fk_info = (m_fk3.group(2).strip(), m_fk3.group(1).strip(), fk_on_delete)
 
         tutor_desc = (
             f"Columna calculada automáticamente a partir de `{computed_expr}` (no requiere inserción manual)."

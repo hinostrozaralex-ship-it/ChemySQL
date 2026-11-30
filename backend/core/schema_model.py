@@ -170,9 +170,17 @@ class MasterSchemaContract(BaseModel):
 
 
 class NLPInferenceRequest(BaseModel):
-    text: str = Field(..., description="Descripción en texto libre en español")
+    text: str = Field(..., description="Descripción en texto libre en español o inglés")
     db_name: Optional[str] = Field(default=None)
     dialect: Literal["sqlite", "mysql", "postgresql", "sqlserver"] = "sqlite"
+    strict_mode: bool = Field(
+        default=False,
+        description="Si es True, crea solo las tablas y columnas mencionadas explícitamente sin enriquecer con plantillas.",
+    )
+    preserve_db_name: bool = Field(
+        default=False,
+        description="Si es True, mantiene exactamente db_name sin sobrescribirlo con el nombre detectado en el texto.",
+    )
 
 
 class AutoFixRequest(BaseModel):
@@ -196,6 +204,7 @@ class QueryExecutionRequest(BaseModel):
     db_name: str
     sql: str
     confirmed_dangerous: bool = False
+    allow_db_switch: Optional[Literal["stay", "switch"]] = None
     page: int = 1
     page_size: int = 50
 
@@ -264,3 +273,16 @@ class SaveLayoutRequest(BaseModel):
 
 class QueryDecomposeRequest(BaseModel):
     sql: str = ""
+
+
+class SaveProjectBundleRequest(BaseModel):
+    schema_contract: MasterSchemaContract
+    active_sql_script: str = ""
+    chen_png_base64: Optional[str] = None
+    er_png_base64: Optional[str] = None
+
+
+class CloneProjectRequest(BaseModel):
+    source_db_name: str
+    new_db_name: Optional[str] = None
+    new_title: Optional[str] = None
