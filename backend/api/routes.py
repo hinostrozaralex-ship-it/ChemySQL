@@ -708,6 +708,7 @@ def execute_sql_query(req: QueryExecutionRequest) -> Any:
             sql=req.sql,
             confirmed_dangerous=req.confirmed_dangerous,
             allow_db_switch=req.allow_db_switch,
+            update_mode=req.update_mode,
             page=req.page,
             page_size=req.page_size,
         )

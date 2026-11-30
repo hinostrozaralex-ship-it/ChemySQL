@@ -1824,16 +1824,19 @@ class DatabaseEngine:
         sql: str,
         confirmed_dangerous: bool = False,
         allow_db_switch: Optional[Literal["stay", "switch"]] = None,
+        update_mode: bool = False,
         page: int = 1,
         page_size: int = 100,
     ) -> Dict[str, Any]:
         """
         Ejecuta una consulta o script SQL multi-sentencia sobre el motor SQLite protegida por:
         1. Aislamiento de proyectos (Opción B: pregunta antes de cambiar/crear otra BD con CREATE DATABASE / USE).
-        2. Compatibilidad clásica DBMS (CREATE DATABASE, USE, SHOW DATABASES, SHOW TABLES, DESCRIBE, DDL MySQL/PostgreSQL).
-        3. El Escudo Anti-Desastres (bloqueando UPDATE/DELETE sin WHERE y DROP/TRUNCATE con conteo exacto de impacto).
-        4. El Analizador Dinámico de EXPLAIN QUERY PLAN (detectando Full Table Scans y ofreciendo índice en 1 clic).
-        5. El Desglosador Lógico Paso a Paso del Modo Tutor y sincronización automática del Lienzo ER + carpeta del proyecto tras DDL.
+        2. Modo Actualizar BD (Opción C híbrida):
+           - Solo DDL (CREATE TABLE/VIEW) sobre BD con datos -> migra preservando datos existentes (con respaldo .db.bak).
+           - Script completo (CREATE TABLE + INSERT) o BD vacía -> reconstrucción limpia atómica (BEGIN/ROLLBACK + respaldo .db.bak).
+        3. Compatibilidad clásica DBMS (CREATE DATABASE, USE, SHOW DATABASES, SHOW TABLES, DESCRIBE, DDL MySQL/PostgreSQL).
+        4. El Escudo Anti-Desastres (bloqueando UPDATE/DELETE sin WHERE y DROP/TRUNCATE con conteo exacto de impacto).
+        5. El Analizador Dinámico de EXPLAIN QUERY PLAN y sincronización automática del Lienzo ER + carpeta del proyecto tras DDL.
         """
         statements = split_sql_statements(sql)
         if not statements:
@@ -1869,6 +1872,142 @@ class DatabaseEngine:
                             ),
                             "statement_type": "CREATE DATABASE" if m_cd else "USE",
                         }
+
+        # 0b. Modo Actualizar BD (Opción C Híbrida directa con respaldo .db.bak automático)
+        update_backup_path: Optional[str] = None
+        update_strategy: Optional[str] = None
+        rebuild_reset_dbs: Set[str] = set()
+        if update_mode:
+            target_update_db = current_db
+            if allow_db_switch == "switch":
+                for raw_stmt in statements:
+                    m_cd = re.match(
+                        r"^CREATE\s+DATABASE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?",
+                        raw_stmt.strip(),
+                        flags=re.IGNORECASE,
+                    )
+                    m_us = re.match(
+                        r"^USE\s+[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?$",
+                        raw_stmt.strip(),
+                        flags=re.IGNORECASE,
+                    )
+                    if m_cd:
+                        target_update_db = to_snake_case(m_cd.group(1)) or target_update_db
+                    elif m_us:
+                        target_update_db = to_snake_case(m_us.group(1)) or target_update_db
+
+            db_file_upd = self._db_path(target_update_db)
+            existing_rows = 0
+            if db_file_upd.exists():
+                prev_for_bak = self.load_or_introspect_schema(target_update_db)
+                bak = self._create_pre_migration_backup(target_update_db, db_file_upd, prev_for_bak.version)
+                if bak:
+                    update_backup_path = str(bak)
+                try:
+                    with self._connect(db_file_upd) as c_cnt:
+                        cur_cnt = c_cnt.cursor()
+                        for t_obj in prev_for_bak.tables:
+                            try:
+                                cur_cnt.execute(f"SELECT COUNT(*) FROM {quote_identifier(t_obj.name, 'sqlite')}")
+                                existing_rows += int(cur_cnt.fetchone()[0])
+                            except sqlite3.Error:
+                                pass
+                except sqlite3.Error:
+                    existing_rows = 0
+
+            ddl_stmts = [
+                s for s in statements
+                if re.match(r"^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?(?:TABLE|VIEW|INDEX)\b", s, flags=re.IGNORECASE)
+            ]
+            dml_stmts = [
+                s for s in statements
+                if re.match(r"^\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b", s, flags=re.IGNORECASE)
+            ]
+            select_stmts = [
+                s for s in statements
+                if re.match(r"^\s*(?:SELECT|WITH|PRAGMA|EXPLAIN)\b", s, flags=re.IGNORECASE)
+            ]
+
+            # Rama 1 (Híbrida): Solo DDL (sin INSERT/DML) sobre una BD que ya tiene filas -> migrar preservando datos
+            if ddl_stmts and not dml_stmts and existing_rows > 0 and db_file_upd.exists():
+                try:
+                    start_mig = time.perf_counter()
+                    prev_contract = self.load_or_introspect_schema(target_update_db)
+                    ddl_only_sql = ";\n".join(ddl_stmts) + ";"
+                    parsed_contract = self.transpiler.parse_ddl_to_contract(ddl_only_sql, base_contract=prev_contract)
+                    parsed_contract.db_name = target_update_db
+                    if not parsed_contract.tables:
+                        raise ValueError("No se detectaron tablas DDL para migrar.")
+                    deploy_res = self.deploy_schema(
+                        parsed_contract,
+                        populate_mock_data=False,
+                        confirmed_destructive=True,
+                    )
+                    # Si el script también incluía SELECT al final, ejecutar la última consulta SELECT
+                    sel_columns: List[str] = []
+                    sel_rows: List[Dict[str, Any]] = []
+                    sel_rowcount = 0
+                    sel_is_select = False
+                    if select_stmts:
+                        sel_res = self.execute_query(
+                            db_name=target_update_db,
+                            sql=select_stmts[-1],
+                            confirmed_dangerous=True,
+                            allow_db_switch="stay",
+                            update_mode=False,
+                            page=page,
+                            page_size=page_size,
+                        )
+                        sel_columns = sel_res.get("columns", [])
+                        sel_rows = sel_res.get("rows", [])
+                        sel_rowcount = sel_res.get("row_count", 0)
+                        sel_is_select = bool(sel_res.get("is_select"))
+
+                    elapsed_mig = round((time.perf_counter() - start_mig) * 1000, 2)
+                    mig_summary = (deploy_res.get("migration") or {}).get("summary", "Migración aplicada.")
+                    fresh_c = MasterSchemaContract.model_validate(deploy_res["schema_contract"])
+                    return {
+                        "blocked_by_shield": False,
+                        "is_select": sel_is_select,
+                        "columns": sel_columns,
+                        "rows": sel_rows,
+                        "row_count": sel_rowcount,
+                        "page": 1,
+                        "page_size": max(1, min(1000, int(page_size or 100))),
+                        "total_pages": 1,
+                        "truncated": False,
+                        "elapsed_ms": elapsed_mig,
+                        "explain_plan": [],
+                        "index_recommendations": [],
+                        "tutor_breakdown": self.tutor.decompose_sql_query(statements[-1]),
+                        "execution_log": [
+                            f"Modo Actualizar BD (migración preservando {existing_rows} fila(s) existentes): {mig_summary}",
+                            *(
+                                [f"Copia de seguridad automática creada en: {Path(update_backup_path).name}"]
+                                if update_backup_path
+                                else []
+                            ),
+                        ],
+                        "active_db_name": target_update_db,
+                        "switched_db": target_update_db if target_update_db != current_db else None,
+                        "schema_updated": True,
+                        "update_strategy": "migrate_preserve_data",
+                        "backup_path": update_backup_path,
+                        "schema_contract": deploy_res["schema_contract"],
+                        "ddl_previews": self.transpiler.build_all_ddl_previews(fresh_c),
+                        "databases": self.list_databases(),
+                        "project_dir": deploy_res.get("project_dir"),
+                        "saved_files": deploy_res.get("saved_files"),
+                    }
+                except Exception:
+                    # Si la migración incremental no es viable (ej. cambio incompatible de PK/FK),
+                    # pasar automáticamente a Rama 2: Reconstrucción limpia atómica (con backup ya creado).
+                    pass
+
+            # Rama 2 (Híbrida): Reconstrucción limpia atómica (BEGIN -> DROP existentes -> ejecutar script -> FK check -> COMMIT)
+            if ddl_stmts:
+                update_strategy = "clean_rebuild"
+                rebuild_reset_dbs.add(target_update_db)
 
         # 1. Revisar cada sentencia con el Escudo Anti-Desastres antes de ejecutar
         if not confirmed_dangerous:
@@ -1948,6 +2087,7 @@ class DatabaseEngine:
 
         tx_conns: Dict[str, sqlite3.Connection] = {}
         tx_dirty: Set[str] = set()
+        tx_rebuilt: Set[str] = set()
         search_cursor = 0
 
         def get_tx_conn(target_db: str) -> sqlite3.Connection:
@@ -1956,7 +2096,29 @@ class DatabaseEngine:
             db_file_target = self._db_path(target_db)
             conn_tx = sqlite3.connect(db_file_target, isolation_level=None)
             conn_tx.row_factory = sqlite3.Row
-            conn_tx.execute("PRAGMA foreign_keys = ON;")
+            if target_db in rebuild_reset_dbs and target_db not in tx_rebuilt:
+                # Reconstrucción limpia atómica: desactivar FK antes de BEGIN para poder dropear en cualquier orden
+                # dentro de la misma transacción (si algo falla después, ROLLBACK restaura todas las tablas previas).
+                conn_tx.execute("PRAGMA foreign_keys = OFF;")
+                conn_tx.execute("BEGIN")
+                tx_dirty.add(target_db)
+                tx_rebuilt.add(target_db)
+                cur_drop = conn_tx.cursor()
+                cur_drop.execute(
+                    "SELECT type, name FROM sqlite_master WHERE type IN ('view', 'table') AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'view' THEN 0 ELSE 1 END"
+                )
+                for obj_type, obj_name in cur_drop.fetchall():
+                    q_name = quote_identifier(obj_name, "sqlite")
+                    if obj_type == "view":
+                        cur_drop.execute(f"DROP VIEW IF EXISTS {q_name}")
+                    else:
+                        cur_drop.execute(f"DROP TABLE IF EXISTS {q_name}")
+                execution_log.append(
+                    f"Modo Actualizar BD (reconstrucción limpia atómica en '{target_db}.db')"
+                    + (f" · Backup: {Path(update_backup_path).name}" if update_backup_path else "")
+                )
+            else:
+                conn_tx.execute("PRAGMA foreign_keys = ON;")
             tx_conns[target_db] = conn_tx
             return conn_tx
 
@@ -2100,6 +2262,27 @@ class DatabaseEngine:
                     else:
                         execution_log.append(f"Sentencia DML ejecutada ({affected} filas afectadas).")
 
+            # Verificar integridad referencial en BDs reconstruidas antes de confirmar la transacción
+            for db_k in list(tx_rebuilt):
+                fk_violations = tx_conns[db_k].execute("PRAGMA foreign_key_check;").fetchall()
+                if fk_violations:
+                    for db_rb in list(tx_dirty):
+                        try:
+                            tx_conns[db_rb].execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    tx_dirty.clear()
+                    first_v = dict(fk_violations[0])
+                    raw_msg = f"FOREIGN KEY constraint failed en tabla '{first_v.get('table', '?')}' (referencia a '{first_v.get('parent', '?')}')"
+                    raise SQLExecutionDetailError(
+                        f"Error de integridad referencial al actualizar: {raw_msg}",
+                        line=1,
+                        statement=statements[-1][:220],
+                        raw_error=raw_msg,
+                        hint=_build_sql_error_hint("FOREIGN KEY constraint failed"),
+                        rolled_back=True,
+                    )
+
             # Confirmar todas las transacciones pendientes al finalizar sin errores
             for db_k in list(tx_dirty):
                 tx_conns[db_k].execute("COMMIT")
@@ -2131,6 +2314,8 @@ class DatabaseEngine:
             "active_db_name": current_db,
             "switched_db": switched_db,
             "schema_updated": schema_updated,
+            "update_strategy": update_strategy,
+            "backup_path": update_backup_path,
         }
 
         if schema_updated:

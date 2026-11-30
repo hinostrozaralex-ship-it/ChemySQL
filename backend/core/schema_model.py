@@ -205,6 +205,7 @@ class QueryExecutionRequest(BaseModel):
     sql: str
     confirmed_dangerous: bool = False
     allow_db_switch: Optional[Literal["stay", "switch"]] = None
+    update_mode: bool = False
     page: int = 1
     page_size: int = 50
 

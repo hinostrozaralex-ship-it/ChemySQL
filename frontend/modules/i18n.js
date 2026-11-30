@@ -287,6 +287,7 @@ export function applyLanguageToDOM(lang = "es") {
     }
 
     setSpanText("#btn-save-project-bundle", l === "en" ? "Save Project" : "Guardar Proyecto");
+    setSpanText("#btn-update-db-sql", l === "en" ? "Update DB" : "Actualizar BD");
     const strictLbl = document.getElementById("nlp-strict-mode-label");
     if (strictLbl) {
         strictLbl.textContent = l === "en" ? "Strict mode (cited fields only)" : "Modo estricto (solo campos citados)";

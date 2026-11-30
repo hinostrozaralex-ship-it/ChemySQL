@@ -2,6 +2,16 @@
 
 Todos los cambios relevantes de **ChemySQL** se documentan en este archivo.
 
+## [1.8.1] - 2026-11-30
+
+### Añadido y mejorado
+* **Botón `Actualizar BD` (Modo Híbrido Inteligente) junto a `Ejecutar SQL`:**
+  * Permite editar scripts `CREATE TABLE` / `INSERT` y re-aplicarlos directamente en 1 clic sin sufrir errores de *"table already exists"* ni claves duplicadas.
+  * **Estrategia híbrida automática (directa, con respaldo `.db.bak` en `backups/`):**
+    * Si el script es **solo DDL** (`CREATE TABLE` / `CREATE VIEW`, sin `INSERT`) sobre una BD con datos, migra el esquema **preservando las filas existentes**.
+    * Si el script incluye **`CREATE TABLE` + `INSERT`** (o la BD está vacía), realiza una **reconstrucción limpia atómica** dentro de una transacción (`BEGIN` / `PRAGMA foreign_key_check` / `COMMIT` / `ROLLBACK`) que restaura todo intacto si hay algún error SQL.
+  * **Recuperación en 1 clic:** si en `Ejecutar SQL` normal salta `table X already exists`, el banner de error muestra el botón directo **`Actualizar BD con este script`**.
+
 ## [1.8.0] - 2026-11-30
 
 ### Añadido y mejorado

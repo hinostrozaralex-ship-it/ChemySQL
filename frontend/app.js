@@ -1725,17 +1725,19 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         }
     }
 
-    async function executeSQLQuery(confirmedDangerous = false, targetPage = 1, allowDbSwitch = null) {
+    async function executeSQLQuery(confirmedDangerous = false, targetPage = 1, allowDbSwitch = null, updateMode = false) {
         const textarea = document.getElementById("sql-code-textarea");
         if (!textarea || !state.contract) return;
 
         let sql = "";
         let startLineOffset = 0;
         let isSelection = false;
+        let effectiveUpdateMode = Boolean(updateMode);
         if (confirmedDangerous) {
             sql = state.pendingDangerousSql;
         } else if (allowDbSwitch && state.pendingDbSwitchSql) {
             sql = state.pendingDbSwitchSql;
+            effectiveUpdateMode = Boolean(state.pendingDbSwitchUpdateMode);
         } else if (targetPage > 1 && state.sqlResults.lastSql) {
             sql = state.sqlResults.lastSql;
         } else if (sqlEditor && typeof sqlEditor.getSelectedOrAllText === "function") {
@@ -1759,6 +1761,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     sql: sql,
                     confirmed_dangerous: confirmedDangerous,
                     allow_db_switch: allowDbSwitch,
+                    update_mode: effectiveUpdateMode,
                     page: targetPage,
                     page_size: state.sqlResults.pageSize || 100,
                 }),
@@ -1766,10 +1769,12 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
 
             if (res.requires_db_switch_confirm) {
                 state.pendingDbSwitchSql = sql;
+                state.pendingDbSwitchUpdateMode = effectiveUpdateMode;
                 openDbSwitchModal(res);
                 return;
             }
             state.pendingDbSwitchSql = null;
+            state.pendingDbSwitchUpdateMode = false;
             state.sqlResults.lastSql = sql;
             state.sqlResults.page = res.page || 1;
             state.sqlResults.totalPages = res.total_pages || 1;
@@ -1793,7 +1798,11 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 if (res.databases) state.databases = res.databases;
                 syncAllViews();
                 await saveProjectBundle(true);
-                if (res.switched_db) {
+                if (res.update_strategy === "migrate_preserve_data") {
+                    showToast("BD actualizada migrando el esquema y preservando tus datos (backup .db.bak creado).");
+                } else if (res.update_strategy === "clean_rebuild") {
+                    showToast("BD reconstruida limpiamente con tu script (backup .db.bak creado y carpeta sincronizada).");
+                } else if (res.switched_db) {
                     showToast(`Base de datos activa: ${res.switched_db}.db (Esquema, Lienzo ER y carpeta sincronizados).`);
                 } else {
                     showToast("Cambios DDL aplicados y sincronizados con el Lienzo ER, Auditor y carpeta del proyecto.");
@@ -1833,6 +1842,9 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 metrics.textContent = `${t("errLinePrefix", state.lang)} ${realLine} · Error`;
             }
             if (banner) {
+                const isAlreadyExistsErr = /already\s+exists|ya\s+existe/i.test(String(sqlErr.raw_error || displayMsg || ""));
+                const updateBtnLabel =
+                    state.lang === "en" ? "Update DB with this script" : "Actualizar BD con este script";
                 banner.innerHTML = `
                     <div class="sql-error-banner-card">
                         <div class="sql-error-banner-top">
@@ -1842,7 +1854,12 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                                     ? `<span class="inspector-rollback-pill">${escapeHtml(t("errRollbackBadge", state.lang))}</span>`
                                     : ""
                             }
-                            <button type="button" id="btn-banner-jump-err" class="btn-xs" style="margin-left:auto;">
+                            ${
+                                isAlreadyExistsErr
+                                    ? `<button type="button" id="btn-banner-update-db" class="btn btn-primary btn-xs" style="margin-left:auto;">${escapeHtml(updateBtnLabel)}</button>`
+                                    : ""
+                            }
+                            <button type="button" id="btn-banner-jump-err" class="btn-xs" ${isAlreadyExistsErr ? "" : 'style="margin-left:auto;"'}>
                                 ${escapeHtml(t("errJumpBtn", state.lang))} &rarr;
                             </button>
                         </div>
@@ -1854,6 +1871,9 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                         }
                     </div>
                 `;
+                document.getElementById("btn-banner-update-db")?.addEventListener("click", () => {
+                    executeSQLQuery(false, 1, null, true);
+                });
                 document.getElementById("btn-banner-jump-err")?.addEventListener("click", () => {
                     if (sqlEditor && typeof sqlEditor.jumpToLine === "function") {
                         sqlEditor.jumpToLine(realLine);
@@ -2581,7 +2601,11 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
     }
 
     function bindSQLEditorControls() {
-        document.getElementById("btn-execute-sql").addEventListener("click", () => executeSQLQuery(false, 1));
+        document.getElementById("btn-execute-sql").addEventListener("click", () => executeSQLQuery(false, 1, null, false));
+        const btnUpdateDb = document.getElementById("btn-update-db-sql");
+        if (btnUpdateDb) {
+            btnUpdateDb.addEventListener("click", () => executeSQLQuery(false, 1, null, true));
+        }
 
         const btnSqlPrev = document.getElementById("btn-sql-page-prev");
         const btnSqlNext = document.getElementById("btn-sql-page-next");

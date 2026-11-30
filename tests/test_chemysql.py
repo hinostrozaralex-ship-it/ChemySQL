@@ -758,6 +758,57 @@ class TestAPISecurity(unittest.TestCase):
         self.assertEqual(t_hor.primary_key, ["cod_pista", "fecha", "hora_inicio"])
         self.assertEqual(c_struct.relations[0].on_delete, "CASCADE")
 
+    def test_update_db_hybrid_mode_preserves_data_or_rebuilds_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DatabaseEngine(Path(tmp))
+            # 1. Primera ejecución normal: crea tabla e inserta 2 filas
+            script_v1 = (
+                "CREATE TABLE clientes (id INTEGER PRIMARY KEY, nombre VARCHAR(80) NOT NULL);\n"
+                "INSERT INTO clientes (id, nombre) VALUES (1, 'Ana'), (2, 'Luis');"
+            )
+            eng.execute_query("lab_upd", script_v1)
+
+            # 2. Rama 1 (Híbrida): editar solo DDL (añadir columna 'ciudad') SIN INSERT -> migra preservando las 2 filas!
+            ddl_v2 = (
+                "CREATE TABLE clientes (\n"
+                "    id INTEGER PRIMARY KEY,\n"
+                "    nombre VARCHAR(80) NOT NULL,\n"
+                "    ciudad VARCHAR(60)\n"
+                ");"
+            )
+            res_mig = eng.execute_query("lab_upd", ddl_v2, update_mode=True)
+            self.assertEqual(res_mig["update_strategy"], "migrate_preserve_data")
+            self.assertIsNotNone(res_mig["backup_path"])
+            self.assertTrue(Path(res_mig["backup_path"]).exists())
+            rows_after_mig = eng.execute_query("lab_upd", "SELECT id, nombre, ciudad FROM clientes ORDER BY id;")
+            self.assertEqual(len(rows_after_mig["rows"]), 2)
+            self.assertEqual(rows_after_mig["rows"][0]["nombre"], "Ana")
+
+            # 3. Rama 2 (Híbrida): script completo con CREATE TABLE + INSERT -> reconstrucción limpia atómica sin already exists ni UNIQUE
+            script_v3 = (
+                "CREATE TABLE clientes (\n"
+                "    id INTEGER PRIMARY KEY,\n"
+                "    nombre VARCHAR(80) NOT NULL,\n"
+                "    vip BOOLEAN DEFAULT 0\n"
+                ");\n"
+                "INSERT INTO clientes (id, nombre, vip) VALUES (1, 'Carlos', 1), (2, 'Marta', 0), (3, 'Elena', 1);"
+            )
+            res_reb = eng.execute_query("lab_upd", script_v3, update_mode=True)
+            self.assertEqual(res_reb["update_strategy"], "clean_rebuild")
+            rows_after_reb = eng.execute_query("lab_upd", "SELECT COUNT(*) AS total FROM clientes;")
+            self.assertEqual(rows_after_reb["rows"][0]["total"], 3)
+
+            # 4. Seguridad atómica: si el nuevo script tiene un error SQL, ROLLBACK restaura intactas las 3 filas previas
+            broken_script = (
+                "CREATE TABLE clientes (id INTEGER PRIMARY KEY, nombre VARCHAR(80));\n"
+                "INSERT INTO clientes (id, nombre) VALUES (1, 'Uno'), (1, 'DuplicadoPK');"
+            )
+            with self.assertRaises(SQLExecutionDetailError) as ctx:
+                eng.execute_query("lab_upd", broken_script, update_mode=True)
+            self.assertTrue(ctx.exception.rolled_back)
+            rows_still_intact = eng.execute_query("lab_upd", "SELECT COUNT(*) AS total FROM clientes;")
+            self.assertEqual(rows_still_intact["rows"][0]["total"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

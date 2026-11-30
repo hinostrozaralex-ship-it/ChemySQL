@@ -650,6 +650,14 @@
                         <div class="sql-editor-toolbar">
                             <span class="editor-label">Editor SQL · Tab / &rarr;: Completar línea · Ctrl+Espacio: Sugerencias · Ctrl+Enter: Ejecutar</span>
                             <div class="editor-autocomplete-chips" id="sql-autocomplete-chips"></div>
+                            <button id="btn-update-db-sql" class="btn btn-secondary btn-sm" type="button" title="Actualizar BD con este script (híbrido: migra preservando datos si es solo DDL, o reconstruye limpiamente con backup .db.bak automático si incluye INSERT)">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <polyline points="23 4 23 10 17 10"></polyline>
+                                    <polyline points="1 20 1 14 7 14"></polyline>
+                                    <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                                </svg>
+                                <span>Actualizar BD</span>
+                            </button>
                             <button id="btn-execute-sql" class="btn btn-primary btn-sm" type="button">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                     <polygon points="5 3 19 12 5 21 5 3"></polygon>
@@ -968,15 +976,15 @@
             <span class="statusbar-sep"></span>
             <button id="btn-lang-toggle" class="statusbar-btn" type="button" title="Cambiar idioma / Switch language">ES · EN</button>
             <span class="statusbar-sep"></span>
-            <span class="statusbar-item">ChemySQL v1.8.0</span>
+            <span class="statusbar-item">ChemySQL v1.8.1</span>
         </div>
     </footer>
 
     <!-- Módulos JavaScript -->
-    <script src="/er_canvas.js?v=28"></script>
-    <script src="/relational_diagram.js?v=28"></script>
-    <script src="/tutor_module.js?v=28"></script>
-    <script src="/sql_editor.js?v=28"></script>
-    <script type="module" src="/app.js?v=28"></script>
+    <script src="/er_canvas.js?v=29"></script>
+    <script src="/relational_diagram.js?v=29"></script>
+    <script src="/tutor_module.js?v=29"></script>
+    <script src="/sql_editor.js?v=29"></script>
+    <script type="module" src="/app.js?v=29"></script>
 </body>
 </html>
