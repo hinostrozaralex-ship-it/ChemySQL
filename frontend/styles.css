@@ -43,6 +43,7 @@
 
     --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: "Cascadia Code", "Cascadia Mono", "Consolas", "Liberation Mono", monospace;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
     --sidebar-left-width: 268px;
     --sidebar-right-width: 376px;
@@ -224,8 +225,8 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .brand-title {
     font-size: 16px;
-    font-weight: 700;
-    letter-spacing: -0.025em;
+    font-weight: 600;
+    letter-spacing: 0;
     color: var(--text-primary);
     line-height: 1.15;
 }
@@ -412,7 +413,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     width: 28px;
     height: 28px;
     font-size: 14px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .btn-icon:hover,
@@ -483,9 +484,9 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     color: var(--text-secondary);
     font-family: var(--font-sans);
     font-size: 12.5px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
-    transition: all 150ms ease;
+    transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), border-color 150ms var(--ease-out);
 }
 
 .mode-switch-btn.active[data-mode="standard"] {
@@ -505,8 +506,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 .nlp-command-bar {
     background-color: var(--bg-surface-elevated);
     border-bottom: 1px solid var(--border-subtle);
-    padding: 10px 14px;
-    transition: max-height 200ms ease;
+    padding: 12px 16px;
     flex-shrink: 0;
 }
 
@@ -521,7 +521,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .nlp-section-title {
     font-size: 16px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--text-primary);
 }
 
@@ -724,7 +724,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .sidebar-heading {
     font-size: 14px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--text-primary);
 }
 
@@ -745,7 +745,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     padding: 2px 7px;
     border-radius: 999px;
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
 }
 
@@ -787,7 +787,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .workspace-folder-label {
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--text-primary);
 }
 
@@ -842,7 +842,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 .inspector-error-badge {
     font-family: var(--font-mono);
     font-size: 11.5px;
-    font-weight: 700;
+    font-weight: 600;
     padding: 2px 8px;
     border-radius: 999px;
     background-color: var(--accent-crimson);
@@ -1135,7 +1135,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     border-radius: 4px;
     font-family: var(--font-mono);
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
     font-style: normal;
 }
 
@@ -1228,7 +1228,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     fill: var(--text-primary);
     font-family: var(--font-mono);
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .er-nodes-layer {
@@ -1303,8 +1303,8 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 .er-node-title {
     font-family: var(--font-mono);
     font-size: 12.5px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
+    font-weight: 600;
+    letter-spacing: 0;
     color: var(--text-primary);
 }
 
@@ -1451,7 +1451,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .drawer-heading {
     font-size: 14px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .insert-drawer-fields {
@@ -1486,7 +1486,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     border-bottom: 1px solid var(--border-strong);
     border-right: 1px solid var(--border-subtle);
     font-size: 11.5px;
-    font-weight: 700;
+    font-weight: 600;
     white-space: nowrap;
     z-index: 2;
 }
@@ -1513,16 +1513,17 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .cell-null {
     color: var(--text-muted);
-    font-style: italic;
+    font-family: var(--font-mono);
     font-size: 11px;
     background-color: var(--bg-surface-elevated);
     border: 1px solid var(--border-subtle);
-    border-radius: 3px;
-    padding: 1px 5px;
+    border-radius: 4px;
+    padding: 1px 6px;
 }
 
 .cell-num {
     text-align: right;
+    font-variant-numeric: tabular-nums;
 }
 
 .fk-cell-btn {
@@ -1601,7 +1602,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 .fk-popover-title {
     font-family: var(--font-mono);
     font-size: 12.5px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--accent-indigo);
 }
 
@@ -1754,7 +1755,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 .sql-filename-pill {
     font-family: var(--font-mono);
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--accent-cyan);
     background-color: var(--accent-cyan-tint);
     border: 1px solid var(--accent-cyan);
@@ -1783,7 +1784,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .builder-heading {
     font-size: 14px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .sql-presets-bar {
@@ -1864,7 +1865,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .editor-label {
     font-size: 12.5px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--text-secondary);
 }
 
@@ -1961,12 +1962,12 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .hl-keyword {
     color: var(--accent-cyan);
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .hl-type {
     color: var(--accent-emerald);
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .hl-string {
@@ -1984,8 +1985,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .hl-ghost {
     color: var(--text-muted);
-    opacity: 0.55;
-    font-style: italic;
+    opacity: 0.52;
 }
 
 .sql-autocomplete-popup {
@@ -2022,7 +2022,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     padding: 1px 5px;
     border-radius: 3px;
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     flex-shrink: 0;
 }
 
@@ -2083,7 +2083,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .decomposer-title {
     font-size: 13px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--accent-cyan);
 }
 
@@ -2127,7 +2127,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     background-color: var(--accent-cyan-tint);
     color: var(--accent-cyan);
     font-family: var(--font-mono);
-    font-weight: 700;
+    font-weight: 600;
     font-size: 12px;
 }
 
@@ -2212,7 +2212,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .results-heading {
     font-size: 13.5px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .execution-metrics {
@@ -2271,7 +2271,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .audit-title {
     font-size: 12.5px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--text-primary);
     line-height: 1.35;
 }
@@ -2280,7 +2280,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
     padding: 1px 7px;
     border-radius: 4px;
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     flex-shrink: 0;
 }
 
@@ -2488,7 +2488,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 .shield-title,
 .modal-title {
     font-size: 16px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--text-primary);
 }
 
@@ -2530,7 +2530,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 .shield-metric-value {
     font-family: var(--font-mono);
     font-size: 24px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--accent-crimson);
     font-variant-numeric: tabular-nums;
 }
@@ -2552,7 +2552,7 @@ body[data-app-mode="standard"] .sql-editor-workspace {
 
 .shield-safe-label {
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--accent-emerald);
 }
 
@@ -2770,7 +2770,7 @@ html[data-viewport="mobile"] body {
 .rd-banner-title {
     fill: var(--text-primary);
     font-size: 15px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .rd-banner-subtitle {
@@ -2801,7 +2801,7 @@ html[data-viewport="mobile"] body {
     fill: var(--accent-emerald);
     font-family: var(--font-mono);
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .rd-entity-rect {
@@ -2819,7 +2819,7 @@ html[data-viewport="mobile"] body {
 .rd-entity-text {
     fill: var(--text-primary);
     font-size: 13.5px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .rd-diamond {
@@ -2837,7 +2837,7 @@ html[data-viewport="mobile"] body {
 .rd-diamond-text {
     fill: var(--text-primary);
     font-size: 12.5px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .rd-oval {
@@ -2862,7 +2862,7 @@ html[data-viewport="mobile"] body {
 }
 
 .rd-text-pk {
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .rd-underline-pk {
@@ -2895,7 +2895,7 @@ html[data-viewport="mobile"] body {
     fill: var(--accent-amber);
     font-family: var(--font-mono);
     font-size: 13px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .rd-table-border {
@@ -2940,14 +2940,14 @@ html[data-viewport="mobile"] body {
     fill: var(--accent-cyan);
     font-family: var(--font-mono);
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .rd-tcol-flags {
     fill: var(--accent-cyan);
     font-family: var(--font-mono);
     font-size: 11.5px;
-    font-weight: 700;
+    font-weight: 600;
 }
 
 .rd-key-arc {
@@ -3031,7 +3031,7 @@ html[data-viewport="mobile"] body {
     border-radius: 4px;
     font-family: var(--font-mono);
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     background: var(--accent-emerald-tint);
     color: var(--accent-emerald);
     border: 1px solid var(--accent-emerald);
@@ -3050,7 +3050,7 @@ html[data-viewport="mobile"] body {
     margin-top: 6px;
     font-family: var(--font-mono);
     font-size: 13px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--accent-cyan);
     word-break: break-word;
 }
@@ -3090,7 +3090,7 @@ html[data-viewport="mobile"] body {
 .rd-leg-nn {
     font-family: var(--font-mono);
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--accent-emerald);
     font-style: normal;
 }
@@ -3098,7 +3098,7 @@ html[data-viewport="mobile"] body {
 .rd-leg-opt {
     font-family: var(--font-mono);
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
     color: var(--accent-emerald);
     font-style: normal;
 }
@@ -3315,7 +3315,7 @@ html[data-viewport="mobile"] body {
 .gutter-error-line {
     background-color: var(--accent-crimson);
     color: #ffffff;
-    font-weight: 700;
+    font-weight: 600;
     padding-right: 4px;
     border-radius: 3px 0 0 3px;
 }
@@ -3383,7 +3383,7 @@ html[data-viewport="mobile"] body {
 .audit-score-value {
     font-family: var(--font-mono);
     font-size: 22px;
-    font-weight: 800;
+    font-weight: 600;
     color: var(--text-primary);
     font-variant-numeric: tabular-nums;
 }
@@ -3404,7 +3404,7 @@ html[data-viewport="mobile"] body {
     justify-content: center;
     font-family: var(--font-mono);
     font-size: 16px;
-    font-weight: 800;
+    font-weight: 600;
 }
 
 .audit-grade-badge.tone-ok {
@@ -3436,7 +3436,7 @@ html[data-viewport="mobile"] body {
 .audit-score-fill {
     height: 100%;
     border-radius: 999px;
-    transition: width 220ms ease;
+    transition: transform 220ms var(--ease-out), opacity 180ms var(--ease-out);
 }
 
 .audit-score-fill.tone-ok {
@@ -3475,7 +3475,7 @@ html[data-viewport="mobile"] body {
     background-color: var(--accent-cyan-tint);
     border-color: var(--accent-cyan);
     color: var(--accent-cyan);
-    font-weight: 700;
+    font-weight: 600;
 }
 
 /* v1.8.0: Acciones de tarjeta de proyecto (Clonar + Eliminar) y Toggle Modo Estricto NLP */
@@ -3520,4 +3520,37 @@ html[data-viewport="mobile"] body {
 .nlp-strict-toggle input[type="checkbox"] {
     accent-color: var(--accent-cyan);
     cursor: pointer;
+}
+
+/* ==========================================================================
+   Unslop Polish: Tactile Controls, Keyboard Focus Rings & Tabular Metrics
+   ========================================================================== */
+[data-theme="dark"] .btn-primary,
+[data-theme="dark"] .btn-accent {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.btn:active:not(:disabled),
+.btn-tool:active:not(:disabled),
+.btn-icon:active:not(:disabled) {
+    transform: scale(0.98);
+}
+
+.btn:focus-visible,
+.btn-tool:focus-visible,
+.btn-icon:focus-visible,
+.panel-tab:focus-visible,
+.view-tab:focus-visible,
+.control-input:focus-visible,
+.control-select:focus-visible,
+.pill-btn:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+}
+
+.statusbar-item,
+.db-item-meta,
+.audit-score-badge,
+.code-line-gutter {
+    font-variant-numeric: tabular-nums;
 }

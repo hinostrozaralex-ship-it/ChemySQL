@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de **ChemySQL** se documentan en este archivo.
 
+## [1.8.2] - 2026-12-10
+
+### Corregido y pulido
+* **Corrección de bugs en exportación, estado e importación:**
+  * Corregido `ReferenceError` en `saveProjectBundle()` (`relDiagram`) para que **Guardar Proyecto** y el auto-guardado generen correctamente `<proyecto>_chen.png`, `<proyecto>_er.png` y `<proyecto>.chemysql`.
+  * `getChenPngDataUrl()` ahora inicializa `this.render(targetContract)` antes de exportar, garantizando maquetación y verbos personalizados aun sin abrir previamente la pestaña de Diagrama Relacional.
+  * Reseteo del botón de confirmación al cancelar una migración destructiva en el modal (`closeDel()`).
+  * `import_project_bundle()` ahora restaura `active_sql_script` en el Editor SQL y sincroniza la subcarpeta completa del proyecto.
+  * `Actualizar BD` detecta scripts con `DROP`/`ALTER` explícitos y aplica reconstrucción limpia atómica con respaldo `.db.bak` y `ROLLBACK`.
+  * Sincronizada la caché de recursos frontend (`?v=30`) para `styles.css` y todos los módulos JS.
+* **Pulido de interfaz (`unslop`):**
+  * Jerarquía tipográfica refinada (`font-weight: 600/500`, cifras `tabular-nums`, sin tracking negativo en textos pequeños ni itálicas innecesarias en `NULL` / *Ghost Text*).
+  * Transiciones explícitas con curva `--ease-out`, feedback táctil en botones y anillos `:focus-visible` accesibles en todos los controles.
+
 ## [1.8.1] - 2026-11-30
 
 ### Añadido y mejorado

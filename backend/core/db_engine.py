@@ -874,10 +874,12 @@ class DatabaseEngine:
             contract = MasterSchemaContract.model_validate(data["schema_contract"])
             history = data.get("history") if isinstance(data.get("history"), list) else []
             sqlite_b64 = data.get("sqlite_db_base64")
+            active_sql_script = str(data.get("active_sql_script") or "")
         else:
             contract = MasterSchemaContract.model_validate(data)
             history = []
             sqlite_b64 = None
+            active_sql_script = ""
 
         clean_db = to_snake_case(contract.db_name) or "proyecto_importado"
         contract.db_name = clean_db
@@ -905,10 +907,13 @@ class DatabaseEngine:
         if history:
             hist_file.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        self.save_project_bundle(contract, active_sql_script=active_sql_script)
+
         return {
             "imported": True,
             "db_name": clean_db,
             "restored_sqlite_db": restored_db,
+            "active_sql_script": active_sql_script,
             "schema_contract": contract.model_dump(),
             "ddl_previews": self.transpiler.build_all_ddl_previews(contract),
             "history": self.get_version_history(clean_db),
@@ -1928,8 +1933,13 @@ class DatabaseEngine:
                 if re.match(r"^\s*(?:SELECT|WITH|PRAGMA|EXPLAIN)\b", s, flags=re.IGNORECASE)
             ]
 
-            # Rama 1 (Híbrida): Solo DDL (sin INSERT/DML) sobre una BD que ya tiene filas -> migrar preservando datos
-            if ddl_stmts and not dml_stmts and existing_rows > 0 and db_file_upd.exists():
+            destructive_ddl_stmts = [
+                s for s in statements
+                if re.match(r"^\s*(?:DROP|ALTER)\b", s, flags=re.IGNORECASE)
+            ]
+
+            # Rama 1 (Híbrida): Solo DDL CREATE (sin INSERT/DML ni DROP/ALTER) sobre una BD que ya tiene filas -> migrar preservando datos
+            if ddl_stmts and not dml_stmts and not destructive_ddl_stmts and existing_rows > 0 and db_file_upd.exists():
                 try:
                     start_mig = time.perf_counter()
                     prev_contract = self.load_or_introspect_schema(target_update_db)

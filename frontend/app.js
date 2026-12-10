@@ -1211,9 +1211,9 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     : (document.getElementById("sql-code-textarea")?.value || "");
             let chenPng = null;
             let erPng = null;
-            if (relationalDiagram && typeof relationalDiagram.getChenPngDataUrl === "function") {
+            if (relDiagram && typeof relDiagram.getChenPngDataUrl === "function") {
                 try {
-                    chenPng = await relationalDiagram.getChenPngDataUrl(state.contract);
+                    chenPng = await relDiagram.getChenPngDataUrl(state.contract);
                 } catch (_) {
                     chenPng = null;
                 }
@@ -3205,6 +3205,11 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         const closeDel = () => {
             delModal.classList.add("hidden");
             pendingDeleteCallback = null;
+            const confirmBtn = document.getElementById("btn-confirm-del-modal");
+            if (confirmBtn) {
+                confirmBtn.textContent =
+                    state.lang === "en" ? "Delete Permanently" : "Eliminar Definitivamente";
+            }
         };
         document.getElementById("btn-cancel-del-modal").addEventListener("click", closeDel);
         document.getElementById("btn-confirm-del-modal").addEventListener("click", async () => {
@@ -3327,6 +3332,9 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
             state.history = res.history || [];
             state.databases = res.databases || state.databases;
             if (relDiagram) relDiagram.lastDbKey = "";
+            if (res.active_sql_script && typeof res.active_sql_script === "string" && res.active_sql_script.trim()) {
+                setSQLCodeValue(res.active_sql_script);
+            }
             undoManager.reset(state.contract);
             syncAllViews();
             erCanvas.fitToViewport();

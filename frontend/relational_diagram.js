@@ -1231,9 +1231,8 @@ class RelationalDiagramController {
         const prevSubmode = this.submode;
         const prevInner = this.svg.innerHTML;
         try {
-            this.contract = targetContract;
             this.submode = "chen";
-            this._renderChenDiagram();
+            this.render(targetContract);
             const built = this._buildExportableSvgString();
             if (!built) return null;
 
