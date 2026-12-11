@@ -503,28 +503,7 @@ class RelationalDiagramController {
         });
         const entityTables = tables.filter((t) => !assocTables.has(t.name) && !multivaluedTables.has(t.name));
 
-        const colsPerRow = entityTables.length <= 2 ? 2 : entityTables.length <= 4 ? 2 : 3;
-        const spacingX = this.showAttributes ? 500 : 340;
-        const spacingY = this.showAttributes ? 410 : 250;
-
-        let minEntX = Infinity;
-        let minEntY = Infinity;
-
-        entityTables.forEach((tbl, idx) => {
-            const key = `ent:${tbl.name}`;
-            if (!posMap[key]) {
-                const col = idx % colsPerRow;
-                const row = Math.floor(idx / colsPerRow);
-                posMap[key] = {
-                    x: 220 + col * spacingX,
-                    y: 210 + row * spacingY,
-                };
-            }
-            if (posMap[key].x < minEntX) minEntX = posMap[key].x;
-            if (posMap[key].y < minEntY) minEntY = posMap[key].y;
-        });
-
-        // 2. Construir lista de rombos (1:N, 1:1, reflexivas, N:M binarias y N-arias / ternarias >= 3 FKs)
+        // 1. Construir lista de rombos primero para conocer el grafo de conectividad al maquetar
         const chenRelations = [];
         const handledAssoc = new Set();
 
@@ -596,7 +575,129 @@ class RelationalDiagramController {
             });
         });
 
-        // Posicionar cada rombo (centroide para N-arias, punto medio para binarias, lateral para reflexivas)
+        // 2. Auto-layout consciente del grafo (hub + vecinos adyacentes sin cruces)
+        const spacingX = this.showAttributes ? 500 : 340;
+        const spacingY = this.showAttributes ? 430 : 260;
+
+        const needsAutoGrid = entityTables.some((tbl) => !posMap[`ent:${tbl.name}`]);
+        if (needsAutoGrid && entityTables.length > 0) {
+            const adj = {};
+            const hasReflexive = new Set();
+            entityTables.forEach((t) => {
+                adj[t.name] = new Set();
+            });
+            chenRelations.forEach((cr) => {
+                if (cr.isReflexive) {
+                    hasReflexive.add(cr.left);
+                    return;
+                }
+                const pts = (cr.participants || []).map((p) => p.table).filter((n) => adj[n]);
+                for (let i = 0; i < pts.length; i += 1) {
+                    for (let j = i + 1; j < pts.length; j += 1) {
+                        if (pts[i] !== pts[j]) {
+                            adj[pts[i]].add(pts[j]);
+                            adj[pts[j]].add(pts[i]);
+                        }
+                    }
+                }
+            });
+
+            const occupied = new Set();
+            const cellByEnt = {};
+            const reserveCell = (entName, col, row) => {
+                cellByEnt[entName] = { col, row };
+                occupied.add(`${col},${row}`);
+                if (!posMap[`ent:${entName}`]) {
+                    posMap[`ent:${entName}`] = {
+                        x: 220 + col * spacingX,
+                        y: 210 + row * spacingY,
+                    };
+                }
+            };
+
+            const findNearestFreeCell = (baseCol, baseRow, preferOffsets) => {
+                for (const [dc, dr] of preferOffsets) {
+                    const c = baseCol + dc;
+                    const r = baseRow + dr;
+                    if (c >= 0 && r >= 0 && !occupied.has(`${c},${r}`)) {
+                        return { col: c, row: r };
+                    }
+                }
+                for (let r = 0; r < 10; r += 1) {
+                    for (let c = 0; c < 10; c += 1) {
+                        if (!occupied.has(`${c},${r}`)) return { col: c, row: r };
+                    }
+                }
+                return { col: 0, row: 0 };
+            };
+
+            // Elegir nodo raíz con mayor grado de conectividad (hub)
+            const sortedByDegree = [...entityTables].sort((a, b) => {
+                const degDiff = (adj[b.name]?.size || 0) - (adj[a.name]?.size || 0);
+                return degDiff !== 0 ? degDiff : 0;
+            });
+
+            const visited = new Set();
+            const queue = [];
+            sortedByDegree.forEach((rootTbl) => {
+                if (visited.has(rootTbl.name)) return;
+                const rootCell = findNearestFreeCell(0, 0, [[0, 0], [0, 1], [1, 0], [2, 0], [0, 2]]);
+                reserveCell(rootTbl.name, rootCell.col, rootCell.row);
+                visited.add(rootTbl.name);
+                queue.push(rootTbl.name);
+
+                while (queue.length > 0) {
+                    const curr = queue.shift();
+                    const currCell = cellByEnt[curr];
+                    const neighbors = [...(adj[curr] || [])].filter((n) => !visited.has(n));
+                    // Priorizar: 1) nodos con reflexiva (arriba-derecha con espacio libre), 2) hojas puras (debajo), 3) nodos con hijos (diagonal/derecha para expandirse)
+                    neighbors.sort((a, b) => {
+                        const aRef = hasReflexive.has(a) ? 1 : 0;
+                        const bRef = hasReflexive.has(b) ? 1 : 0;
+                        if (aRef !== bRef) return bRef - aRef;
+                        const aDeg = adj[a]?.size || 0;
+                        const bDeg = adj[b]?.size || 0;
+                        return aDeg - bDeg;
+                    });
+                    neighbors.forEach((nb) => {
+                        let preferred;
+                        if (hasReflexive.has(nb)) {
+                            preferred = [[1, 0], [0, 1], [1, 1], [2, 0]];
+                        } else if ((adj[nb]?.size || 0) <= 1) {
+                            preferred = [[0, 1], [1, 0], [1, 1], [0, 2], [2, 1]];
+                        } else {
+                            preferred = [[1, 1], [1, 0], [0, 1], [2, 1], [1, 2]];
+                        }
+                        const cell = findNearestFreeCell(currCell.col, currCell.row, preferred);
+                        reserveCell(nb, cell.col, cell.row);
+                        visited.add(nb);
+                        queue.push(nb);
+                    });
+                }
+            });
+        }
+
+        let minEntX = Infinity;
+        let minEntY = Infinity;
+        entityTables.forEach((tbl) => {
+            const p = posMap[`ent:${tbl.name}`];
+            if (!p) return;
+            if (p.x < minEntX) minEntX = p.x;
+            if (p.y < minEntY) minEntY = p.y;
+        });
+
+        // Helper para detectar si un punto o segmento choca con otra entidad intermedia o rombo ya ubicado
+        const pointDistToSegment = (px, py, x1, y1, x2, y2) => {
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            const lenSq = dx * dx + dy * dy;
+            if (lenSq < 1) return Math.hypot(px - x1, py - y1);
+            const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+            return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+        };
+
+        // Posicionar cada rombo con anti-colisión frente a entidades intermedias y otros rombos
+        const placedDiamonds = [];
         chenRelations.forEach((cr, idx) => {
             const key = `rel:${cr.id}`;
             if (!posMap[key]) {
@@ -620,26 +721,85 @@ class RelationalDiagramController {
                     const pL = posMap[`ent:${cr.left}`] || { x: 220, y: 210 };
                     const pR = posMap[`ent:${cr.right}`] || { x: 520, y: 210 };
                     if (cr.isReflexive) {
-                        posMap[key] = { x: pL.x + 195, y: pL.y };
+                        const candidates = [
+                            { x: pL.x + 195, y: pL.y },
+                            { x: pL.x, y: pL.y - 170 },
+                            { x: pL.x, y: pL.y + 170 },
+                            { x: pL.x - 195, y: pL.y },
+                        ];
+                        let best = candidates[0];
+                        let bestMinDist = -1;
+                        for (const cand of candidates) {
+                            let minD = 9999;
+                            entityTables.forEach((et) => {
+                                if (et.name === cr.left) return;
+                                const pe = posMap[`ent:${et.name}`];
+                                if (pe) minD = Math.min(minD, Math.hypot(cand.x - pe.x, cand.y - pe.y));
+                            });
+                            if (minD > bestMinDist) {
+                                bestMinDist = minD;
+                                best = cand;
+                            }
+                        }
+                        posMap[key] = best;
                     } else {
                         const dx = pR.x - pL.x;
                         const dy = pR.y - pL.y;
-                        // Desplazar perpendicularmente solo si hay múltiples relaciones entre el mismo par
+                        const norm = Math.hypot(dx, dy) || 1;
+                        const ux = -dy / norm;
+                        const uy = dx / norm;
+
                         const samePairCount = chenRelations.filter(
                             (o) =>
                                 !o.isNary &&
                                 ((o.left === cr.left && o.right === cr.right) ||
                                     (o.left === cr.right && o.right === cr.left))
                         ).length;
-                        const offset = samePairCount > 1 ? (idx % 2 === 0 ? -28 : 28) : 0;
-                        const norm = Math.hypot(dx, dy) || 1;
-                        posMap[key] = {
-                            x: Math.round((pL.x + pR.x) / 2 + (-dy / norm) * offset),
-                            y: Math.round((pL.y + pR.y) / 2 + (dx / norm) * offset),
-                        };
+                        const baseOffset = samePairCount > 1 ? (idx % 2 === 0 ? -36 : 36) : 0;
+
+                        const mx = (pL.x + pR.x) / 2;
+                        const my = (pL.y + pR.y) / 2;
+
+                        // Comprobar si la línea recta pL -> pR atraviesa alguna entidad intermedia
+                        const hasObstacleOnLine = entityTables.some((et) => {
+                            if (et.name === cr.left || et.name === cr.right) return false;
+                            const pe = posMap[`ent:${et.name}`];
+                            if (!pe) return false;
+                            return pointDistToSegment(pe.x, pe.y, pL.x, pL.y, pR.x, pR.y) < 120;
+                        });
+
+                        const offsetsToTry = hasObstacleOnLine
+                            ? [155, -155, 235, -235, 0]
+                            : [baseOffset, 120, -120, 190, -190];
+
+                        let bestPos = { x: Math.round(mx + ux * baseOffset), y: Math.round(my + uy * baseOffset) };
+                        let bestScore = -1;
+                        for (const off of offsetsToTry) {
+                            const cx = Math.round(mx + ux * off);
+                            const cy = Math.round(my + uy * off);
+                            let minClear = 9999;
+                            entityTables.forEach((et) => {
+                                if (et.name === cr.left || et.name === cr.right) return;
+                                const pe = posMap[`ent:${et.name}`];
+                                if (pe) minClear = Math.min(minClear, Math.hypot(cx - pe.x, cy - pe.y));
+                            });
+                            placedDiamonds.forEach((pd) => {
+                                minClear = Math.min(minClear, Math.hypot(cx - pd.x, cy - pd.y));
+                            });
+                            if (minClear > 135 && (!hasObstacleOnLine || Math.abs(off) >= 120)) {
+                                bestPos = { x: cx, y: cy };
+                                break;
+                            }
+                            if (minClear > bestScore) {
+                                bestScore = minClear;
+                                bestPos = { x: cx, y: cy };
+                            }
+                        }
+                        posMap[key] = bestPos;
                     }
                 }
             }
+            placedDiamonds.push(posMap[key]);
         });
 
         // 3. Calcular ángulos ocupados por líneas de relación en cada entidad para evitar colisiones de óvalos

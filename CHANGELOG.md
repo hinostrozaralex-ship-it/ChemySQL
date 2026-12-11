@@ -2,6 +2,13 @@
 
 Todos los cambios relevantes de **ChemySQL** se documentan en este archivo.
 
+## [1.9.1] - 2026-12-11
+
+### Mejorado
+* **Auto-layout inteligente por grafo y anti-colisión de rombos en Conceptual (Chen):**
+  * Distribuye automáticamente las entidades partiendo del nodo más conectado (hub) mediante BFS para colocar nodos con reflexivas, hojas y cadenas derivadas sin cruces de líneas.
+  * Desvía automáticamente cualquier rombo binario cuya línea atraviese una entidad intermedia o colisione con otro rombo, y elige el lateral más libre para relaciones reflexivas.
+
 ## [1.9.0] - 2026-12-11
 
 ### Añadido y mejorado
