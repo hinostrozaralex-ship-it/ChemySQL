@@ -484,6 +484,7 @@ def infer_schema_from_text(req: NLPInferenceRequest) -> Dict[str, Any]:
             dialect=req.dialect,
             strict_mode=req.strict_mode,
             preserve_db_name=req.preserve_db_name,
+            natural_pk=req.natural_pk,
         )
         engine.auditor.audit_schema(contract)
         return {

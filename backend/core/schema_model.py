@@ -48,6 +48,18 @@ class TableModel(BaseModel):
         default=False,
         description="Indica si es una tabla intermedia generada para resolver una relación N:M",
     )
+    is_multivalued_table: bool = Field(
+        default=False,
+        description="Indica si es una tabla normalizada 1FN derivada de un atributo multivaluado (óvalo doble en Chen)",
+    )
+    multivalued_owner_table: Optional[str] = Field(
+        default=None,
+        description="Tabla propietaria del atributo multivaluado (ej. alumno para telefono_alumno)",
+    )
+    multivalued_attr_label: Optional[str] = Field(
+        default=None,
+        description="Nombre del atributo multivaluado para mostrar en Chen (ej. telefonos)",
+    )
     is_historical: bool = Field(
         default=False,
         description="Indica si almacena registros históricos o contables (facturas, pagos, pedidos, ventas, reparaciones)",
@@ -85,6 +97,26 @@ class RelationModel(BaseModel):
     via_table: Optional[str] = Field(
         default=None,
         description="Nombre de la tabla asociativa si forma parte de una relación N:M",
+    )
+    verb: Optional[str] = Field(
+        default=None,
+        description="Verbo o nombre semántico de la relación en Chen (ej. Trabaja, Pertenece, Inscribe, Mentoriza)",
+    )
+    source_cardinality: Optional[str] = Field(
+        default=None,
+        description="Cardinalidad mínima/máxima en el lado origen/hijo (ej. '(1,1)', '(0,1)', '(1,N)')",
+    )
+    target_cardinality: Optional[str] = Field(
+        default=None,
+        description="Cardinalidad mínima/máxima en el lado destino/padre (ej. '(1,N)', '(0,N)', '(1,1)')",
+    )
+    source_role: Optional[str] = Field(
+        default=None,
+        description="Rol en el lado origen para relaciones reflexivas (ej. 'mentorizado')",
+    )
+    target_role: Optional[str] = Field(
+        default=None,
+        description="Rol en el lado destino para relaciones reflexivas (ej. 'mentor')",
     )
     tutor_explanation: str = Field(
         default="",
@@ -176,6 +208,10 @@ class NLPInferenceRequest(BaseModel):
     strict_mode: bool = Field(
         default=False,
         description="Si es True, crea solo las tablas y columnas mencionadas explícitamente sin enriquecer con plantillas.",
+    )
+    natural_pk: bool = Field(
+        default=False,
+        description="Si es True (Modo Académico), usa claves primarias naturales detectadas en el texto y PK compuestas en tablas asociativas/multivaluadas.",
     )
     preserve_db_name: bool = Field(
         default=False,

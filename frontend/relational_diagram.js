@@ -487,7 +487,21 @@ class RelationalDiagramController {
         const posMap = this.positions.chen;
 
         const assocTables = new Set(tables.filter((t) => t.is_associative).map((t) => t.name));
-        const entityTables = tables.filter((t) => !assocTables.has(t.name));
+        const multivaluedTables = new Set(tables.filter((t) => t.is_multivalued_table).map((t) => t.name));
+        const mvAttrsByOwner = {};
+        tables.forEach((t) => {
+            if (!t.is_multivalued_table || !t.multivalued_owner_table) return;
+            const owner = t.multivalued_owner_table;
+            if (!mvAttrsByOwner[owner]) mvAttrsByOwner[owner] = [];
+            mvAttrsByOwner[owner].push({
+                name: t.multivalued_attr_label || t.name,
+                is_pk: false,
+                is_unique: false,
+                is_fk: false,
+                isMultivalued: true,
+            });
+        });
+        const entityTables = tables.filter((t) => !assocTables.has(t.name) && !multivaluedTables.has(t.name));
 
         const colsPerRow = entityTables.length <= 2 ? 2 : entityTables.length <= 4 ? 2 : 3;
         const spacingX = this.showAttributes ? 500 : 340;
@@ -521,21 +535,22 @@ class RelationalDiagramController {
                 const extraAttrs = (tbl.columns || []).filter((c) => !c.is_pk && !c.is_fk);
                 const participants = assocRels.map((r) => ({
                     table: r.target_table,
-                    card: "(0,N)",
+                    card: r.target_cardinality || "(0,N)",
                     fkCol: r.source_column,
                 }));
                 const isNary = participants.length >= 3;
                 const isReflexive = !isNary && participants[0].table === participants[1].table;
                 const relKey = `assoc_${tbl.name}`;
+                const modelVerb = assocRels.find((r) => r.verb)?.verb;
                 chenRelations.push({
                     id: relKey,
                     isNary,
                     participants,
                     left: participants[0].table,
                     right: participants[1].table,
-                    verb: this.customVerbs[relKey] || tbl.name.replace(/_/g, " "),
-                    leftCard: "(0,N)",
-                    rightCard: "(0,N)",
+                    verb: this.customVerbs[relKey] || modelVerb || tbl.name.replace(/_/g, " "),
+                    leftCard: participants[0].card,
+                    rightCard: participants[1].card,
                     isDouble: true,
                     isReflexive,
                     extraAttrs,
@@ -545,7 +560,13 @@ class RelationalDiagramController {
         });
 
         relations.forEach((rel) => {
-            if (handledAssoc.has(rel.source_table) || assocTables.has(rel.source_table)) return;
+            if (
+                handledAssoc.has(rel.source_table) ||
+                assocTables.has(rel.source_table) ||
+                multivaluedTables.has(rel.source_table)
+            ) {
+                return;
+            }
             const srcTbl = tables.find((t) => t.name === rel.source_table);
             const fkCol = srcTbl ? (srcTbl.columns || []).find((c) => c.name === rel.source_column) : null;
             const isMandatory = fkCol ? !fkCol.nullable : true;
@@ -553,8 +574,8 @@ class RelationalDiagramController {
             const isWeakRel = Boolean(fkCol && fkCol.is_pk && srcPkCols.length > 1);
             const minSrc = isMandatory ? "1" : "0";
             const maxSrc = rel.cardinality === "1:1" ? "1" : "N";
-            const leftCard = rel.cardinality === "1:1" ? `(${minSrc},1)` : `(0,${maxSrc})`;
-            const rightCard = `(${minSrc},1)`;
+            const leftCard = rel.target_cardinality || (rel.cardinality === "1:1" ? `(${minSrc},1)` : `(0,${maxSrc})`);
+            const rightCard = rel.source_cardinality || `(${minSrc},1)`;
             chenRelations.push({
                 id: rel.id,
                 isNary: false,
@@ -564,9 +585,11 @@ class RelationalDiagramController {
                 ],
                 left: rel.target_table,
                 right: rel.source_table,
-                verb: this._inferVerb(rel.source_table, rel.target_table, rel),
+                verb: this.customVerbs[rel.id] || rel.verb || this._inferVerb(rel.source_table, rel.target_table, rel),
                 leftCard,
                 rightCard,
+                leftRole: rel.target_role || null,
+                rightRole: rel.source_role || null,
                 isDouble: isWeakRel,
                 isReflexive: rel.source_table === rel.target_table,
                 extraAttrs: [],
@@ -659,6 +682,8 @@ class RelationalDiagramController {
                     }
                     return c.is_pk;
                 });
+                // Añadir atributos multivaluados (óvalo doble en Chen)
+                (mvAttrsByOwner[tbl.name] || []).forEach((mvCol) => visibleCols.push(mvCol));
 
                 const angles = this._computeCollisionFreeOvalAngles(
                     visibleCols.length,
@@ -712,10 +737,10 @@ class RelationalDiagramController {
                 const dBot = `M ${pL.x + 68} ${pL.y + 10} C ${pL.x + 115} ${pL.y + 70}, ${pRel.x - 45} ${pRel.y + 70}, ${pRel.x + 4 - 60} ${pRel.y + 4}`;
                 linesSvg += `<path d="${dTop}" class="rd-rel-line" fill="none" />`;
                 linesSvg += `<path d="${dBot}" class="rd-rel-line" fill="none" />`;
-                const r1 = this._isEn() ? "Role 1" : "Rol 1";
-                const r2 = this._isEn() ? "Role 2" : "Rol 2";
-                linesSvg += `<text x="${(pL.x + pRel.x) / 2}" y="${pL.y - 54}" class="rd-card-label" text-anchor="middle">${this._esc(cr.leftCard)} · ${r1}</text>`;
-                linesSvg += `<text x="${(pL.x + pRel.x) / 2}" y="${pL.y + 66}" class="rd-card-label" text-anchor="middle">${this._esc(cr.rightCard)} · ${r2}</text>`;
+                const r1 = cr.leftRole || (this._isEn() ? "Role 1" : "Rol 1");
+                const r2 = cr.rightRole || (this._isEn() ? "Role 2" : "Rol 2");
+                linesSvg += `<text x="${(pL.x + pRel.x) / 2}" y="${pL.y - 54}" class="rd-card-label" text-anchor="middle">${this._esc(cr.leftCard)} · ${this._esc(r1)}</text>`;
+                linesSvg += `<text x="${(pL.x + pRel.x) / 2}" y="${pL.y + 66}" class="rd-card-label" text-anchor="middle">${this._esc(cr.rightCard)} · ${this._esc(r2)}</text>`;
                 relBlockedAngles.push(Math.PI);
             } else {
                 cr.participants.forEach((pt) => {
@@ -798,6 +823,7 @@ class RelationalDiagramController {
             const isDisc = Boolean(a.isWeakDiscriminator);
             const isUk = Boolean(a.col.is_unique && !isPk);
             const isDerived = Boolean(a.col.computed_expression);
+            const isMultivalued = Boolean(a.col.isMultivalued);
             const rx = Math.max(46, a.col.name.length * 4.2 + 18);
             const ry = 17;
             if (a.pos.x - rx < minBoundX) minBoundX = a.pos.x - rx;
@@ -814,6 +840,7 @@ class RelationalDiagramController {
             shapesSvg += `
                 <g class="rd-draggable rd-oval-node" data-drag-id="${this._esc(a.key)}">
                     <ellipse cx="${a.pos.x}" cy="${a.pos.y}" rx="${rx}" ry="${ry}" class="rd-oval ${isPk ? "rd-oval-pk" : ""} ${isDerived ? "rd-oval-derived" : ""}" />
+                    ${isMultivalued ? `<ellipse cx="${a.pos.x}" cy="${a.pos.y}" rx="${rx - 4}" ry="${ry - 3.5}" class="rd-oval" />` : ""}
                     <text x="${a.pos.x}" y="${a.pos.y + 4}" class="rd-oval-text ${isPk ? "rd-text-pk" : ""}" text-anchor="middle">${this._esc(a.col.name)}</text>
                     ${underlineSvg}
                 </g>

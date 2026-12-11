@@ -79,6 +79,17 @@ def to_singular(word: str) -> str:
         "direcciones": "direccion",
         "telefonos": "telefono",
         "historiales": "historial",
+        "sedes": "sede",
+        "permisos": "permiso",
+        "licencias": "licencia",
+        "sucursales": "sucursal",
+        "centros": "centro",
+        "mentores": "mentor",
+        "clases": "clase",
+        "bases": "base",
+        "fases": "fase",
+        "redes": "red",
+        "meses": "mes",
     }
     if w in irregulars:
         return irregulars[w]
@@ -860,6 +871,7 @@ class SpanishNLPParser:
         dialect: str = "sqlite",
         strict_mode: bool = False,
         preserve_db_name: bool = False,
+        natural_pk: bool = False,
     ) -> MasterSchemaContract:
         raw_text = (text or "").strip()
         if not raw_text:
@@ -878,6 +890,17 @@ class SpanishNLPParser:
         if self._is_structured_spec(raw_text):
             return self._parse_structured_specification(
                 raw_text, db_name=db_name, dialect=dialect, preserve_db_name=preserve_db_name
+            )
+
+        # Modo 1c (Prioritario): Enunciado Narrativo Académico con cláusulas "De cada ENTIDAD se guarda/anota..."
+        if self._is_academic_narrative_spec(raw_text):
+            return self._parse_academic_narrative_spec(
+                raw_text,
+                db_name=db_name,
+                dialect=dialect,
+                strict_mode=strict_mode,
+                preserve_db_name=preserve_db_name,
+                natural_pk=natural_pk,
             )
 
         norm_text = strip_accents(raw_text.lower())
@@ -1033,6 +1056,17 @@ class SpanishNLPParser:
         if declared_db:
             return declared_db, f"Base de Datos {declared_db.replace('_', ' ').title()}"
 
+        # Detectar nombre propio tras sustantivo de negocio ("La autoescuela ConduceYa...", "La clínica Sanitas...")
+        m_brand = re.search(
+            r"\b(?:autoescuela|empresa|cl[ií]nica|hospital|biblioteca|tienda|restaurante|hotel|gimnasio|academia|escuela|colegio|universidad|club|polideportivo|agencia|compa[nñ][ií]a|banco)\s+([A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑ0-9_]{2,28})\b",
+            raw_text,
+        )
+        if m_brand:
+            brand_raw = m_brand.group(1).strip()
+            brand_slug = to_snake_case(brand_raw)
+            if brand_slug and brand_slug not in ("municipal", "nacional", "provincial", "local", "central", "general"):
+                return (to_snake_case(explicit_db_name) if explicit_db_name else brand_slug, f"Base de Datos {brand_raw}")
+
         domain_patterns = [
             (r"taller\s+mecanico", "taller_mecanico", "Gestión de Taller Mecánico"),
             (r"biblioteca", "biblioteca_municipal", "Sistema de Biblioteca y Préstamos"),
@@ -1169,11 +1203,21 @@ class SpanishNLPParser:
         for pat in syntactic_patterns:
             for m in re.finditer(pat, norm_text):
                 candidate = m.group(1)
+                if candidate in synonyms:
+                    mapped = synonyms[candidate]
+                    if mapped not in found:
+                        found.append(mapped)
+                    continue
                 if (
                     candidate not in self.STOPWORDS_ENTITIES
                     and candidate not in self.KNOWN_ATTRIBUTE_WORDS
                 ):
                     plural_cand = to_plural(candidate)
+                    if plural_cand in synonyms:
+                        mapped = synonyms[plural_cand]
+                        if mapped not in found:
+                            found.append(mapped)
+                        continue
                     if (
                         plural_cand not in found
                         and plural_cand not in self.STOPWORDS_ENTITIES
@@ -1509,6 +1553,724 @@ class SpanishNLPParser:
             row_idx = idx // cols_per_row
             tbl.position_x = 20.0 + col_idx * x_gap
             tbl.position_y = 20.0 + row_idx * y_gap
+
+    # ==========================================================================
+    # MODO 1C: ENUNCIADO NARRATIVO ACADÉMICO ("De cada ENTIDAD se guarda...")
+    # ==========================================================================
+
+    def _is_academic_narrative_spec(self, raw_text: str) -> bool:
+        """Detecta enunciados descriptivos académicos con al menos 2 bloques 'De cada <ENTIDAD> se guarda/anota/registra...'."""
+        norm = strip_accents(raw_text.lower())
+        clauses = re.findall(
+            r"\b(?:de\s+cada|por\s+cada|for\s+each)\s+[a-z][a-z0-9_]{2,24}\s+(?:se\s+)?(?:guarda|guardan|almacena|almacenan|registra|registran|anota|anotan|recoge|recogen|conoce|conocen|stores?|saves?|records?)\b",
+            norm,
+        )
+        return len(clauses) >= 2
+
+    def _normalize_narrative_attr_phrase(self, raw_item: str, entity_sing: str) -> Optional[Tuple[str, Optional[str], bool]]:
+        """
+        Convierte una frase de atributo en prosa (ej. 'su número de profesor', 'tipo (coche o moto)',
+        'todos sus teléfonos de contacto, que pueden ser varios') en:
+        (col_name, check_constraint, is_multivalued)
+        """
+        text = raw_item.strip().strip(".;:")
+        if not text:
+            return None
+        norm = strip_accents(text.lower())
+
+        # Detectar marcador multivaluado ("que pueden ser varios", "pueden ser multiples", "varios telefonos")
+        is_multivalued = bool(
+            re.search(r"\b(?:que\s+pueden?\s+ser\s+(?:varios|varias|multiples)|pueden?\s+tener\s+varios|multiples|varios\s+[a-z]+)\b", norm)
+            or norm.startswith("todos sus ")
+            or norm.startswith("todas sus ")
+        )
+        # Limpiar cláusula relativa explicativa (", que pueden ser varios", "para obtenerlo", "de contacto")
+        norm_clean = re.split(r",\s*que\s+", norm)[0]
+        norm_clean = re.sub(r"\b(?:para\s+[a-z]+|de\s+contacto)\b", "", norm_clean).strip()
+
+        # Extraer enum entre paréntesis: "tipo (coche o moto)" -> CHECK (tipo IN ('coche', 'moto'))
+        check_expr: Optional[str] = None
+        m_paren = re.search(r"\(([^()]{2,80})\)", norm_clean)
+        enum_vals: List[str] = []
+        if m_paren:
+            inner = m_paren.group(1).strip()
+            # Solo tratar como enum si contiene " o " / "," y no son meros ejemplos con "..."
+            if "..." not in inner and "…" not in raw_item:
+                parts = re.split(r"\s*(?:,|/|\bo\b|\by\b|\bor\b)\s*", inner)
+                cleaned_parts = [p.strip(" '\".") for p in parts if p.strip(" '\".") and len(p.strip(" '\".")) <= 24]
+                if len(cleaned_parts) >= 2:
+                    enum_vals = cleaned_parts
+            norm_clean = re.sub(r"\([^()]*\)", "", norm_clean).strip()
+
+        # Limpiar determinantes / posesivos al inicio
+        norm_clean = re.sub(
+            r"^(?:todos\s+sus|todas\s+sus|su|sus|un|una|unos|unas|el|la|los|las|algun|alguna)\s+",
+            "",
+            norm_clean,
+        ).strip()
+        if not norm_clean:
+            return None
+
+        # Mapeos semánticos limpios para frases compuestas en español/inglés
+        phrase_map = {
+            "correo electronico": "email",
+            "correo": "email",
+            "e-mail": "email",
+            "fecha de nacimiento": "fecha_nacimiento",
+            "fecha nacimiento": "fecha_nacimiento",
+            "fecha de alta": "fecha_alta",
+            "fecha alta": "fecha_alta",
+            "fecha de baja": "fecha_baja",
+            "fecha de registro": "fecha_registro",
+            "fecha de inicio": "fecha_inicio",
+            "fecha de fin": "fecha_fin",
+            "edad minima": "edad_minima",
+            "codigo postal": "codigo_postal",
+            "numero de telefono": "telefono",
+            "telefonos": "telefono",
+            "telefono": "telefono",
+            "direccion": "direccion",
+            "localidad": "localidad",
+            "ciudad": "ciudad",
+            "descripcion": "descripcion",
+            "apellidos": "apellidos",
+            "apellido": "apellidos",
+            "nombre": "nombre",
+            "dni": "dni",
+            "nif": "nif",
+            "cif": "cif",
+            "codigo": "codigo",
+            "matricula": "matricula",
+            "marca": "marca",
+            "modelo": "modelo",
+            "tipo": "tipo",
+            "fecha": "fecha",
+            "precio": "precio",
+            "importe": "importe",
+        }
+        col_name: Optional[str] = phrase_map.get(norm_clean)
+        if not col_name:
+            m_num = re.match(r"^numero\s+de\s+([a-z][a-z0-9_]*)$", norm_clean)
+            m_cod = re.match(r"^codigo\s+de\s+([a-z][a-z0-9_]*)$", norm_clean)
+            if m_num:
+                col_name = f"num_{to_singular(m_num.group(1))}"
+            elif m_cod:
+                col_name = f"cod_{to_singular(m_cod.group(1))}"
+            else:
+                # Limpiar preposición "de" intermedia para nombres compuestos cortos
+                tokens = [t for t in re.findall(r"[a-z0-9]+", norm_clean) if t not in ("de", "del", "la", "el", "en")]
+                if not tokens:
+                    return None
+                col_name = "_".join(tokens[:3])
+                if is_multivalued:
+                    col_name = to_singular(col_name)
+
+        if enum_vals:
+            vals_sql = ", ".join(f"'{v}'" for v in enum_vals)
+            check_expr = f"{col_name} IN ({vals_sql})"
+        return col_name, check_expr, is_multivalued
+
+    def _build_narrative_column(
+        self,
+        col_name: str,
+        entity_name: str,
+        is_pk: bool = False,
+        check_expr: Optional[str] = None,
+    ) -> ColumnModel:
+        c = col_name.lower()
+        data_type = "VARCHAR"
+        length: Optional[int] = 100
+        nullable = False
+        is_unique = False
+        auto_inc = False
+        final_check = check_expr
+
+        if c == "codigo" or c.startswith("cod_"):
+            data_type, length = "VARCHAR", 10
+        elif c.startswith("num_") or c == "id":
+            data_type, length = "INTEGER", None
+            auto_inc = is_pk and c == "id"
+        elif c in ("dni", "nif", "cif"):
+            data_type, length, is_unique = "VARCHAR", 15, (not is_pk)
+        elif c == "matricula":
+            data_type, length, is_unique = "VARCHAR", 15, (not is_pk)
+        elif c == "email":
+            data_type, length, nullable, is_unique = "VARCHAR", 120, True, True
+        elif c == "telefono":
+            data_type, length = "VARCHAR", 20
+        elif c == "nombre":
+            data_type, length = "VARCHAR", 80
+        elif c == "apellidos":
+            data_type, length = "VARCHAR", 100
+        elif c == "direccion":
+            data_type, length = "VARCHAR", 150
+        elif c in ("localidad", "ciudad"):
+            data_type, length = "VARCHAR", 80
+        elif c in ("marca", "modelo"):
+            data_type, length = "VARCHAR", 50
+        elif c == "tipo":
+            data_type, length = "VARCHAR", 20
+        elif c == "descripcion":
+            data_type, length = "VARCHAR", 150
+        elif c.startswith("fecha"):
+            data_type, length = "DATE", None
+        elif c in ("precio", "importe", "coste", "costo", "total", "tarifa"):
+            data_type, length = "DECIMAL(8,2)", None
+            if not final_check:
+                final_check = f"{col_name} >= 0"
+        elif "edad" in c:
+            data_type, length = "INTEGER", None
+            if not final_check:
+                final_check = f"{col_name} >= 14" if "minima" in c else f"{col_name} >= 0"
+        else:
+            sem = infer_column_type(col_name)
+            data_type = str(sem["data_type"])
+            length = sem["length"]  # type: ignore[assignment]
+            nullable = bool(sem["nullable"]) and not is_pk
+            is_unique = bool(sem["is_unique"]) and not is_pk
+
+        if is_pk:
+            nullable = False
+            is_unique = False
+
+        return ColumnModel(
+            name=col_name,
+            data_type=data_type,
+            length=length,
+            nullable=nullable,
+            is_pk=is_pk,
+            is_unique=is_unique,
+            auto_increment=auto_inc,
+            check_constraint=final_check,
+            description=f"Atributo '{col_name}' de '{entity_name}' extraído del enunciado.",
+            tutor_explanation=(
+                f"Clave primaria natural '{col_name}' de '{entity_name}'."
+                if is_pk
+                else f"Columna '{col_name}' ({data_type}{f'({length})' if length else ''}) definida en el enunciado."
+            ),
+        )
+
+    def _split_attr_list_smart(self, segment: str) -> List[str]:
+        """Divide listas de atributos en español respetando paréntesis y cláusulas ', que pueden ser varios'."""
+        # Proteger ", que ..." para que no se parta en dos atributos separados
+        protected = re.sub(r",\s*(que\s+pueden?\s+ser\s+[^.;]+)", r" __RELCLAUSE__ \1", segment, flags=re.IGNORECASE)
+        raw_parts: List[str] = []
+        buf: List[str] = []
+        depth = 0
+        for ch in protected:
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    raw_parts.append(part)
+                buf = []
+            else:
+                buf.append(ch)
+        tail = "".join(buf).strip()
+        if tail:
+            raw_parts.append(tail)
+
+        # Dividir " y " / " e " fuera de paréntesis dentro de cada fragmento
+        final_parts: List[str] = []
+        for p in raw_parts:
+            p_restored = p.replace(" __RELCLAUSE__ ", ", ")
+            if "(" not in p_restored:
+                sub = re.split(r"\s+(?:y|e|and)\s+", p_restored, flags=re.IGNORECASE)
+                final_parts.extend([s.strip() for s in sub if s.strip()])
+            else:
+                # Dividir solo si " y " está fuera de paréntesis
+                sub_buf: List[str] = []
+                d = 0
+                i = 0
+                while i < len(p_restored):
+                    ch = p_restored[i]
+                    if ch == "(":
+                        d += 1
+                        sub_buf.append(ch)
+                        i += 1
+                    elif ch == ")":
+                        d = max(0, d - 1)
+                        sub_buf.append(ch)
+                        i += 1
+                    elif d == 0 and re.match(r"\s+(?:y|e|and)\s+", p_restored[i:], flags=re.IGNORECASE):
+                        m_conj = re.match(r"\s+(?:y|e|and)\s+", p_restored[i:], flags=re.IGNORECASE)
+                        piece = "".join(sub_buf).strip()
+                        if piece:
+                            final_parts.append(piece)
+                        sub_buf = []
+                        i += len(m_conj.group(0))  # type: ignore[union-attr]
+                    else:
+                        sub_buf.append(ch)
+                        i += 1
+                last_piece = "".join(sub_buf).strip()
+                if last_piece:
+                    final_parts.append(last_piece)
+        return final_parts
+
+    def _make_fk_col_name(self, parent_table: str, parent_pk: str, role_override: Optional[str] = None) -> str:
+        target_label = role_override or to_singular(parent_table)
+        if parent_pk == "id":
+            return f"{target_label}_id"
+        if parent_pk == "codigo":
+            return f"cod_{target_label}"
+        if parent_pk.startswith("num_"):
+            return f"num_{target_label}"
+        if parent_pk.startswith("cod_"):
+            return f"cod_{target_label}"
+        if parent_pk in ("dni", "nif", "cif", "matricula", "isbn"):
+            return f"{parent_pk}_{target_label}"
+        return f"{parent_pk}_{target_label}"
+
+    def _parse_academic_narrative_spec(
+        self,
+        raw_text: str,
+        db_name: Optional[str] = None,
+        dialect: str = "sqlite",
+        strict_mode: bool = False,
+        preserve_db_name: bool = False,
+        natural_pk: bool = False,
+    ) -> MasterSchemaContract:
+        norm_text = strip_accents(raw_text.lower())
+
+        inferred_db_name, inferred_title = self._infer_project_identity(raw_text, norm_text, db_name)
+        if preserve_db_name and db_name and to_snake_case(db_name):
+            inferred_db_name = to_snake_case(db_name)
+            inferred_title = inferred_db_name.replace("_", " ").title()
+
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?;])\s+|\n+", raw_text) if s.strip()]
+
+        # 1. Extraer entidades y sus atributos explícitos desde cláusulas "De cada <ENTIDAD> se guarda/anota..."
+        entities_ordered: List[str] = []
+        entity_attrs: Dict[str, List[Tuple[str, Optional[str]]]] = {}
+        multivalued_by_entity: Dict[str, List[Tuple[str, str]]] = {}
+
+        clause_pat = re.compile(
+            r"\b(?:de\s+cada|por\s+cada|for\s+each)\s+([a-zA-ZáéíóúÁÉÍÓÚñÑ_][a-zA-ZáéíóúÁÉÍÓÚñÑ0-9_]{2,24})\s+(?:se\s+)?(?:guarda|guardan|almacena|almacenan|registra|registran|anota|anotan|recoge|recogen|conoce|conocen|stores?|saves?|records?)\s+([^.;]+)",
+            flags=re.IGNORECASE,
+        )
+        for sent in sentences:
+            for m in clause_pat.finditer(sent):
+                ent_sing = to_singular(m.group(1))
+                if not ent_sing or ent_sing in self.STOPWORDS_ENTITIES:
+                    continue
+                if ent_sing not in entities_ordered:
+                    entities_ordered.append(ent_sing)
+                    entity_attrs[ent_sing] = []
+                    multivalued_by_entity[ent_sing] = []
+                attr_segment = m.group(2).strip()
+                for raw_item in self._split_attr_list_smart(attr_segment):
+                    parsed = self._normalize_narrative_attr_phrase(raw_item, ent_sing)
+                    if not parsed:
+                        continue
+                    col_name, chk_expr, is_mv = parsed
+                    if is_mv:
+                        plural_lbl = to_plural(col_name)
+                        if (col_name, plural_lbl) not in multivalued_by_entity[ent_sing]:
+                            multivalued_by_entity[ent_sing].append((col_name, plural_lbl))
+                    else:
+                        if not any(existing_c == col_name for existing_c, _ in entity_attrs[ent_sing]):
+                            entity_attrs[ent_sing].append((col_name, chk_expr))
+
+        # 2. Detectar relaciones N:M nombradas (ej. "Los alumnos se matriculan de PERMISOS ... De cada matrícula...")
+        nm_triples: List[Tuple[str, str, str, str, str, str]] = []
+        # (assoc_ent, left_ent, right_ent, left_card, right_card, verb)
+        for sent in sentences:
+            sn = strip_accents(sent.lower())
+            # Buscar "los <A> se <verbo> de/en <B>"
+            m_nm = re.search(
+                r"\b(?:los|las)\s+([a-z]{3,24})\s+se\s+([a-z]{4,24})\s+(?:de|en|a|con)\s+([a-z]{3,24})\b",
+                sn,
+            )
+            if not m_nm:
+                continue
+            left_ent = to_singular(m_nm.group(1))
+            verb_word = m_nm.group(2)
+            right_ent = to_singular(m_nm.group(3))
+            if left_ent not in entities_ordered or right_ent not in entities_ordered or left_ent == right_ent:
+                continue
+            # Verificar que la oración indica cardinalidad N:M ("uno o varios" y "muchos ... o ninguno" / "varios")
+            is_nm_sentence = bool(
+                re.search(r"\b(?:uno\s+o\s+varios|una\s+o\s+varias|varios|varias|muchos|muchas)\b", sn)
+                and re.search(r"\b(?:muchos|muchas|varios|varias|ninguno|ninguna|n\s*:\s*m|m\s*:\s*n)\b", sn)
+            )
+            if not is_nm_sentence:
+                continue
+            # Buscar si alguna entidad ya declarada coincide con la raíz del verbo (ej. matriculan -> matricula)
+            verb_root = verb_word[:6]
+            assoc_ent = next(
+                (e for e in entities_ordered if e not in (left_ent, right_ent) and e.startswith(verb_root[:5])),
+                f"{left_ent}_{right_ent}",
+            )
+            left_card = "(1,N)" if re.search(rf"\b(?:un|una)\s+{left_ent}\b[^.;]{{0,45}}\b(?:uno\s+o\s+varios|una\s+o\s+varias)\b", sn) else "(0,N)"
+            right_card = "(0,N)" if re.search(r"\b(?:o\s+ningun[oa]|puede\s+no\s+tener|cero\s+o)\b", sn) else "(1,N)"
+            verb_label = assoc_ent.replace("_", " ").capitalize()
+            if assoc_ent == "matricula":
+                verb_label = "Matrícula"
+            nm_triples.append((assoc_ent, left_ent, right_ent, left_card, right_card, verb_label))
+
+        assoc_entity_names = {t[0] for t in nm_triples}
+
+        # 3. Construir tablas base con PK Natural (Académico) o PK Subrogada ('id')
+        tables_by_name: Dict[str, TableModel] = {}
+        pk_col_by_table: Dict[str, ColumnModel] = {}
+
+        natural_pk_priority = ("codigo", "matricula", "dni", "nif", "cif", "isbn")
+        for ent in entities_ordered:
+            is_assoc = ent in assoc_entity_names
+            raw_cols = entity_attrs.get(ent, [])
+            cols: List[ColumnModel] = []
+            pk_list: List[str] = []
+
+            if is_assoc:
+                # Las FKs y PK compuesta de la tabla asociativa se inyectan en el paso 4
+                if not natural_pk:
+                    id_col = build_column("id", f"Identificador único de {ent}", is_pk=True)
+                    cols.append(id_col)
+                    pk_list.append("id")
+                for c_name, chk in raw_cols:
+                    cols.append(self._build_narrative_column(c_name, ent, is_pk=False, check_expr=chk))
+            else:
+                chosen_pk_name: Optional[str] = None
+                if natural_pk and raw_cols:
+                    # Buscar primera columna identificadora natural (codigo, num_*, cod_*, matricula, dni...)
+                    for c_name, _ in raw_cols:
+                        if c_name in natural_pk_priority or c_name.startswith(("num_", "cod_", "id_")):
+                            chosen_pk_name = c_name
+                            break
+                    if not chosen_pk_name:
+                        chosen_pk_name = raw_cols[0][0]
+                if not chosen_pk_name:
+                    id_col = build_column("id", f"Identificador único de {ent}", is_pk=True)
+                    cols.append(id_col)
+                    pk_list.append("id")
+                    pk_col_by_table[ent] = id_col
+
+                for c_name, chk in raw_cols:
+                    is_this_pk = c_name == chosen_pk_name
+                    col_obj = self._build_narrative_column(c_name, ent, is_pk=is_this_pk, check_expr=chk)
+                    cols.append(col_obj)
+                    if is_this_pk:
+                        pk_list.append(c_name)
+                        pk_col_by_table[ent] = col_obj
+
+            tables_by_name[ent] = TableModel(
+                name=ent,
+                description=f"Tabla '{ent}' generada a partir del enunciado descriptivo.",
+                is_associative=is_assoc,
+                is_historical=ent in HISTORICAL_KEYWORDS or to_plural(ent) in HISTORICAL_KEYWORDS,
+                primary_key=pk_list,
+                columns=cols,
+                indexes=[],
+                tutor_explanation=(
+                    f"Tabla asociativa '{ent}' que materializa la relación N:M con sus atributos propios."
+                    if is_assoc
+                    else f"Entidad '{ent}' con {len(cols)} atributos extraídos exactamente del enunciado."
+                ),
+            )
+
+        relations: List[RelationModel] = []
+        connected_pairs: Set[Tuple[str, str]] = set()
+
+        def inject_fk(
+            child_tbl_name: str,
+            parent_tbl_name: str,
+            nullable: bool = False,
+            is_pk_part: bool = False,
+            on_delete: str = "RESTRICT",
+            cardinality: str = "1:N",
+            verb: Optional[str] = None,
+            src_card: Optional[str] = None,
+            tgt_card: Optional[str] = None,
+            role_override: Optional[str] = None,
+            src_role: Optional[str] = None,
+            tgt_role: Optional[str] = None,
+            via_table: Optional[str] = None,
+        ) -> None:
+            child_tbl = tables_by_name[child_tbl_name]
+            parent_pk = pk_col_by_table.get(parent_tbl_name)
+            pk_name = parent_pk.name if parent_pk else "id"
+            pk_type = parent_pk.data_type if parent_pk else "INTEGER"
+            pk_len = parent_pk.length if parent_pk else None
+
+            fk_name = self._make_fk_col_name(parent_tbl_name, pk_name, role_override=role_override)
+            if not any(c.name == fk_name for c in child_tbl.columns):
+                fk_col = ColumnModel(
+                    name=fk_name,
+                    data_type=pk_type,
+                    length=pk_len,
+                    nullable=nullable and not is_pk_part,
+                    is_pk=is_pk_part,
+                    is_fk=True,
+                    fk_target_table=parent_tbl_name,
+                    fk_target_column=pk_name,
+                    description=f"Clave foránea hacia {parent_tbl_name}.{pk_name}",
+                    tutor_explanation=f"Clave foránea '{fk_name}' que referencia a '{parent_tbl_name}.{pk_name}'.",
+                )
+                if is_pk_part:
+                    # Insertar al principio con el resto de la PK compuesta
+                    pk_pos = sum(1 for c in child_tbl.columns if c.is_pk)
+                    child_tbl.columns.insert(pk_pos, fk_col)
+                    if fk_name not in child_tbl.primary_key:
+                        child_tbl.primary_key.append(fk_name)
+                else:
+                    child_tbl.columns.append(fk_col)
+
+            relations.append(
+                RelationModel(
+                    id=f"rel_{child_tbl_name}_{fk_name}_{parent_tbl_name}",
+                    source_table=child_tbl_name,
+                    source_column=fk_name,
+                    target_table=parent_tbl_name,
+                    target_column=pk_name,
+                    cardinality=cardinality,  # type: ignore[arg-type]
+                    on_delete=on_delete,  # type: ignore[arg-type]
+                    on_update="CASCADE",
+                    via_table=via_table,
+                    verb=verb,
+                    source_cardinality=src_card,
+                    target_cardinality=tgt_card,
+                    source_role=src_role,
+                    target_role=tgt_role,
+                    tutor_explanation=(
+                        f"Relación '{verb or cardinality}': '{child_tbl_name}.{fk_name}' referencia a "
+                        f"'{parent_tbl_name}.{pk_name}' (ON DELETE {on_delete})."
+                    ),
+                )
+            )
+
+        # 4. Inyectar relaciones N:M nombradas
+        for assoc_ent, left_ent, right_ent, left_card, right_card, verb_label in nm_triples:
+            if assoc_ent not in tables_by_name:
+                tables_by_name[assoc_ent] = TableModel(
+                    name=assoc_ent,
+                    description=f"Tabla asociativa N:M entre '{left_ent}' y '{right_ent}'.",
+                    is_associative=True,
+                    primary_key=[],
+                    columns=[],
+                    indexes=[],
+                )
+            inject_fk(
+                assoc_ent,
+                left_ent,
+                nullable=False,
+                is_pk_part=natural_pk,
+                on_delete="CASCADE",
+                cardinality="1:N",
+                verb=verb_label,
+                src_card="(1,1)",
+                tgt_card=left_card,
+                via_table=assoc_ent,
+            )
+            inject_fk(
+                assoc_ent,
+                right_ent,
+                nullable=False,
+                is_pk_part=natural_pk,
+                on_delete="RESTRICT",
+                cardinality="1:N",
+                verb=verb_label,
+                src_card="(1,1)",
+                tgt_card=right_card,
+                via_table=assoc_ent,
+            )
+            connected_pairs.add(tuple(sorted([left_ent, right_ent])))
+
+        # 5. Inyectar relaciones reflexivas generales ("tienen asignado un <rol>, que es otro <ENTIDAD>" / "es <rol> de otros <ENTIDAD>")
+        reflexive_done: Set[str] = set()
+        for ent in entities_ordered:
+            if ent in assoc_entity_names or ent in reflexive_done:
+                continue
+            pl = to_plural(ent)
+            for sent in sentences:
+                sn = strip_accents(sent.lower())
+                if not re.search(rf"\b(?:{ent}|{pl})\b", sn):
+                    continue
+                m_ref = re.search(
+                    rf"\b(?:un|una)\s+([a-z]{{3,20}}),?\s+que\s+es\s+otr[oa]\s+{ent}\b",
+                    sn,
+                )
+                if not m_ref:
+                    m_ref = re.search(
+                        rf"\b(?:un|una)\s+{ent}\s+es\s+([a-z]{{3,20}})\s+de\s+otr[oa]s?\s+(?:{pl}|{ent})\b",
+                        sn,
+                    )
+                if not m_ref:
+                    continue
+                role_word = to_singular(m_ref.group(1))
+                verb_ref = "Mentoriza" if role_word == "mentor" else role_word.capitalize()
+                src_role_lbl = f"{role_word}izado" if role_word == "mentor" else f"sub_{role_word}"
+                inject_fk(
+                    ent,
+                    ent,
+                    nullable=True,
+                    is_pk_part=False,
+                    on_delete="SET NULL",
+                    cardinality="1:N",
+                    verb=verb_ref,
+                    src_card="(0,1)",
+                    tgt_card="(0,N)",
+                    role_override=role_word,
+                    src_role=src_role_lbl,
+                    tgt_role=role_word,
+                )
+                reflexive_done.add(ent)
+                break
+
+        # 6. Inyectar relaciones 1:N direccionales oración por oración con verbos y cardinalidades reales
+        verb_map = {
+            "trabaja": "Trabaja",
+            "trabajan": "Trabaja",
+            "pertenece": "Pertenece",
+            "pertenecen": "Pertenece",
+            "inscribe": "Inscribe",
+            "inscriben": "Inscribe",
+            "imparte": "Imparte",
+            "imparten": "Imparte",
+            "gestiona": "Gestiona",
+            "asigna": "Asigna",
+            "tiene": "Tiene",
+            "posee": "Posee",
+            "atiende": "Atiende",
+            "realiza": "Realiza",
+            "vende": "Vende",
+            "compra": "Compra",
+            "envia": "Envía",
+        }
+        non_assoc_entities = [e for e in entities_ordered if e not in assoc_entity_names]
+        for sent in sentences:
+            sn = strip_accents(sent.lower())
+            # Saltar oraciones de definición de atributos "De cada X se guarda..."
+            if re.match(r"^(?:de\s+cada|por\s+cada|for\s+each)\s+[a-z]+\s+(?:se\s+)?(?:guarda|almacena|registra|anota)", sn):
+                continue
+            present = [e for e in non_assoc_entities if re.search(rf"\b(?:{e}|{to_plural(e)})\b", sn)]
+            if len(present) < 2:
+                continue
+            for e1 in present:
+                for e2 in present:
+                    if e1 == e2:
+                        continue
+                    pair = tuple(sorted([e1, e2]))
+                    if pair in connected_pairs:
+                        continue
+                    p1, p2 = to_plural(e1), to_plural(e2)
+                    # Patrón fuerte: "cada <child> [se] <verbo> en/a una sola <parent>" -> parent=e2, child=e1
+                    m_child_to_parent = re.search(
+                        rf"\bcada\s+{e1}\s+(?:se\s+)?([a-z]{{3,20}})\s+(?:en|a|de)\s+(?:un|una)\s+(?:sol[oa]|unic[oa])\s+{e2}\b",
+                        sn,
+                    )
+                    if m_child_to_parent:
+                        raw_v = m_child_to_parent.group(1)
+                        verb_lbl = verb_map.get(raw_v, raw_v.capitalize())
+                        # Determinar cardinalidad en el lado padre (e2)
+                        tgt_card = "(1,N)"
+                        if re.search(r"\b(?:puede\s+no\s+tener|todavia\s+ningun|cero\s+o|o\s+ningun[oa])\b", sn):
+                            tgt_card = "(0,N)"
+                        elif re.search(r"\b(?:uno\s+o\s+varios|una\s+o\s+varias|al\s+menos\s+un)\b", sn):
+                            tgt_card = "(1,N)"
+                        src_card = "(1,1)"
+                        inject_fk(
+                            e1,
+                            e2,
+                            nullable=False,
+                            is_pk_part=False,
+                            on_delete="RESTRICT",
+                            cardinality="1:N",
+                            verb=verb_lbl,
+                            src_card=src_card,
+                            tgt_card=tgt_card,
+                        )
+                        connected_pairs.add(pair)
+                        continue
+                    # Patrón alternativo: "cada <parent> tiene uno o varios <child>"
+                    m_parent_to_child = re.search(
+                        rf"\bcada\s+{e2}\s+(?:tiene|posee|contiene)\s+(?:uno\s+o\s+varios|una\s+o\s+varias|varios|varias|muchos|muchas)\s+(?:{p1}|{e1})\b",
+                        sn,
+                    )
+                    if m_parent_to_child:
+                        tgt_card = "(0,N)" if re.search(r"\b(?:puede\s+no\s+tener|o\s+ningun[oa])\b", sn) else "(1,N)"
+                        inject_fk(
+                            e1,
+                            e2,
+                            nullable=False,
+                            is_pk_part=False,
+                            on_delete="RESTRICT",
+                            cardinality="1:N",
+                            verb="Pertenece",
+                            src_card="(1,1)",
+                            tgt_card=tgt_card,
+                        )
+                        connected_pairs.add(pair)
+
+        # 7. Crear tablas normalizadas 1FN para atributos multivaluados (ej. telefono_alumno)
+        for owner_ent, mv_list in multivalued_by_entity.items():
+            for attr_sing, attr_plural in mv_list:
+                mv_table_name = f"{attr_sing}_{owner_ent}"
+                if mv_table_name in tables_by_name:
+                    continue
+                val_col = self._build_narrative_column(attr_sing, mv_table_name, is_pk=True)
+                tables_by_name[mv_table_name] = TableModel(
+                    name=mv_table_name,
+                    description=f"Tabla normalizada 1FN para el atributo multivaluado '{attr_plural}' de '{owner_ent}'.",
+                    is_associative=False,
+                    is_multivalued_table=True,
+                    multivalued_owner_table=owner_ent,
+                    multivalued_attr_label=attr_plural,
+                    primary_key=[attr_sing],
+                    columns=[val_col],
+                    indexes=[],
+                    tutor_explanation=(
+                        f"Tabla normalizada en 1FN ('{mv_table_name}'): almacena múltiples valores de '{attr_sing}' "
+                        f"por cada '{owner_ent}' sin repetir columnas."
+                    ),
+                )
+                inject_fk(
+                    mv_table_name,
+                    owner_ent,
+                    nullable=False,
+                    is_pk_part=True,
+                    on_delete="CASCADE",
+                    cardinality="1:N",
+                    verb=attr_plural.capitalize(),
+                    src_card="(1,1)",
+                    tgt_card="(0,N)",
+                )
+                # Ordenar PK compuesta como [fk_owner, attr_sing]
+                mv_tbl = tables_by_name[mv_table_name]
+                fk_c = next((c for c in mv_tbl.columns if c.is_fk), None)
+                if fk_c:
+                    mv_tbl.columns = [fk_c] + [c for c in mv_tbl.columns if c.name != fk_c.name]
+                    mv_tbl.primary_key = [fk_c.name, attr_sing]
+
+        ordered_tables = list(tables_by_name.values())
+        self._layout_tables_cleanly(ordered_tables)
+
+        return MasterSchemaContract(
+            db_name=inferred_db_name,
+            title=inferred_title,
+            description=raw_text[:280] + ("..." if len(raw_text) > 280 else ""),
+            source_prompt=raw_text,
+            dialect=dialect,  # type: ignore[arg-type]
+            is_deployed=False,
+            version=1,
+            updated_at=datetime.now().isoformat(timespec="seconds"),
+            tables=ordered_tables,
+            relations=relations,
+            audit_alerts=[],
+            tutor_metadata={
+                "parser_mode": "academic_narrative_natural_pk" if natural_pk else "academic_narrative",
+                "nlp_summary": (
+                    f"Modo Enunciado Académico ({'PK Natural' if natural_pk else 'PK Subrogada'}): "
+                    f"se extrajeron {len(ordered_tables)} tablas ({', '.join(t.name for t in ordered_tables)}) "
+                    f"y {len(relations)} relaciones con cardinalidades, verbos y 1FN."
+                ),
+                "detected_entities": [t.name for t in ordered_tables],
+            },
+        )
 
     # ==========================================================================
     # MODO 1A (PRIORITARIO): NOTACIÓN RELACIONAL COMPACTA — TABLA(col1 PK, ...)

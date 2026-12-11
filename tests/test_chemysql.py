@@ -809,6 +809,85 @@ class TestAPISecurity(unittest.TestCase):
             rows_still_intact = eng.execute_query("lab_upd", "SELECT COUNT(*) AS total FROM clientes;")
             self.assertEqual(rows_still_intact["rows"][0]["total"], 3)
 
+    def test_nlp_conduceya_academic_full_spec(self) -> None:
+        from backend.core.nlp_parser import to_singular
+        self.assertEqual(to_singular("sedes"), "sede")
+
+        prompt = (
+            "La autoescuela ConduceYa tiene varias sedes en la provincia de Valencia y quiere una base de datos para gestionar su actividad. "
+            "De cada SEDE se guarda un código, su nombre, la dirección y la localidad. "
+            "En las sedes trabajan PROFESORES: cada profesor trabaja en una sola sede, y en cada sede trabajan uno o varios profesores. "
+            "De cada profesor se guarda su número de profesor, su DNI, nombre, apellidos y fecha de alta. "
+            "Los profesores recién contratados tienen asignado un mentor, que es otro profesor de la autoescuela: un profesor es mentor de otros profesores. "
+            "Un mismo mentor puede tener a su cargo a varios profesores nuevos, y los profesores con experiencia no tienen mentor. "
+            "Cada sede tiene uno o varios VEHÍCULOS, y cada vehículo pertenece a una sola sede. "
+            "De cada vehículo se guarda su matrícula, marca, modelo y tipo (coche o moto). "
+            "De cada ALUMNO se guarda su DNI, nombre, apellidos, fecha de nacimiento, correo electrónico y todos sus teléfonos de contacto, que pueden ser varios. "
+            "Cada alumno se inscribe en una sola sede, y una sede recién abierta puede no tener todavía ningún alumno. "
+            "Los alumnos se matriculan de PERMISOS de conducir (B, A2, C…): un alumno se matricula de uno o varios permisos, "
+            "y en cada permiso puede haber muchos alumnos matriculados, o ninguno. "
+            "De cada permiso se guarda un código, su descripción y la edad mínima para obtenerlo. "
+            "De cada matrícula se anota la fecha y el precio."
+        )
+        parser = SpanishNLPParser()
+        contract = parser.parse_text_to_schema(prompt, natural_pk=True)
+
+        self.assertEqual(contract.db_name, "conduceya")
+        tbl_names = {t.name for t in contract.tables}
+        # Sin duplicar 'estudiantes' y 'alumnos'; con las 7 tablas exactas
+        self.assertNotIn("estudiantes", tbl_names)
+        expected_tables = {"sede", "profesor", "vehiculo", "alumno", "telefono_alumno", "permiso", "matricula"}
+        self.assertEqual(tbl_names, expected_tables)
+
+        by_name = {t.name: t for t in contract.tables}
+        # PKs naturales y compuestas
+        self.assertEqual(by_name["sede"].primary_key, ["codigo"])
+        self.assertEqual(by_name["profesor"].primary_key, ["num_profesor"])
+        self.assertEqual(by_name["vehiculo"].primary_key, ["matricula"])
+        self.assertEqual(by_name["alumno"].primary_key, ["dni"])
+        self.assertEqual(by_name["permiso"].primary_key, ["codigo"])
+        self.assertEqual(by_name["telefono_alumno"].primary_key, ["dni_alumno", "telefono"])
+        self.assertTrue(by_name["telefono_alumno"].is_multivalued_table)
+        self.assertEqual(by_name["matricula"].primary_key, ["dni_alumno", "cod_permiso"])
+        self.assertTrue(by_name["matricula"].is_associative)
+
+        # Columnas exactas sin inventos de plantilla
+        prof_cols = {c.name: c for c in by_name["profesor"].columns}
+        self.assertNotIn("salario", prof_cols)
+        self.assertNotIn("departamento_academico", prof_cols)
+        self.assertIn("cod_sede", prof_cols)
+        self.assertIn("num_mentor", prof_cols)
+        self.assertTrue(prof_cols["num_mentor"].nullable)
+        self.assertTrue(prof_cols["dni"].is_unique)
+
+        veh_cols = {c.name: c for c in by_name["vehiculo"].columns}
+        self.assertIn("cod_sede", veh_cols)
+        self.assertNotIn("kilometraje", veh_cols)
+        self.assertEqual(veh_cols["tipo"].check_constraint, "tipo IN ('coche', 'moto')")
+
+        mat_cols = {c.name: c for c in by_name["matricula"].columns}
+        self.assertIn("fecha", mat_cols)
+        self.assertIn("precio", mat_cols)
+        self.assertNotIn("vehiculo_id", mat_cols)
+
+        # Relaciones exactas con verbos y cardinalidades
+        rel_pairs = {(r.source_table, r.target_table) for r in contract.relations}
+        self.assertIn(("profesor", "sede"), rel_pairs)
+        self.assertIn(("profesor", "profesor"), rel_pairs)
+        self.assertIn(("vehiculo", "sede"), rel_pairs)
+        self.assertIn(("alumno", "sede"), rel_pairs)
+        self.assertIn(("telefono_alumno", "alumno"), rel_pairs)
+        self.assertIn(("matricula", "alumno"), rel_pairs)
+        self.assertIn(("matricula", "permiso"), rel_pairs)
+
+        rel_mentor = next(r for r in contract.relations if r.source_table == "profesor" and r.target_table == "profesor")
+        self.assertEqual(rel_mentor.on_delete, "SET NULL")
+        self.assertEqual(rel_mentor.target_role, "mentor")
+
+        rel_inscribe = next(r for r in contract.relations if r.source_table == "alumno" and r.target_table == "sede")
+        self.assertEqual(rel_inscribe.target_cardinality, "(0,N)")
+        self.assertEqual(rel_inscribe.source_cardinality, "(1,1)")
+
 
 if __name__ == "__main__":
     unittest.main()

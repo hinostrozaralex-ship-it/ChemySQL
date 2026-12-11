@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de **ChemySQL** se documentan en este archivo.
 
+## [1.9.0] - 2026-12-11
+
+### Añadido y mejorado
+* **Motor `Texto a Esquema` de Enunciados Narrativos Académicos + Modo `PK Natural (Académico)`:**
+  * Nuevo analizador de prosa académica (`"De cada ENTIDAD se guarda / anota..."`) que extrae con fidelidad exacta los atributos mencionados (sin columnas inventadas de plantilla), frases compuestas (`num_profesor`, `fecha_alta`, `fecha_nacimiento`, `email`, `edad_minima`) y enumerados entre paréntesis (`tipo (coche o moto)` → `CHECK (tipo IN ('coche', 'moto'))`).
+  * Nuevo conmutador **`PK Natural (Académico)`** (ES/EN) para generar claves primarias naturales del enunciado (`codigo`, `num_profesor`, `matricula`, `dni`), FKs tipadas heredadas (`cod_sede`, `num_mentor`, `dni_alumno`, `cod_permiso`) y PK compuestas en tablas asociativas y multivaluadas.
+  * Detección oración por oración de relaciones **1:N direccionales** con verbos reales (*Trabaja*, *Pertenece*, *Inscribe*) y cardinalidades `(min,max)` reales (`(0,N)`, `(1,N)`, `(1,1)`, `(0,1)`), **reflexivas generales** con roles (`mentor` / `mentorizado`, `ON DELETE SET NULL`), **N:M nombradas con atributos propios** (`matricula` con `fecha`, `precio`) y **atributos multivaluados en 1FN** (`telefono_alumno`).
+  * Corregida morfología española (`sedes → sede`) y deduplicación de sinónimos (evitando tablas duplicadas como `estudiantes` y `alumnos`), más detección automática del nombre propio del proyecto (*"La autoescuela ConduceYa..."* → `conduceya`).
+* **Diagrama Conceptual (Chen) enriquecido:**
+  * Muestra verbos reales en los rombos, cardinalidades exactas `(0,N)/(1,N)/(0,1)/(1,1)`, roles reales en relaciones reflexivas y **óvalo doble** para atributos multivaluados (conservando la tabla normalizada 1FN en Paso a Tablas y SQL).
+
 ## [1.8.2] - 2026-12-10
 
 ### Corregido y pulido

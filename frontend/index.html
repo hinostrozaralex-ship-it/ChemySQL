@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ChemySQL · Estudio Relacional y Laboratorio SQL</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="stylesheet" href="/styles.css?v=30">
+    <link rel="stylesheet" href="/styles.css?v=31">
 </head>
 <body data-app-mode="standard" class="nlp-collapsed">
     <!-- Cabecera Principal de Instrumentación -->
@@ -137,6 +137,10 @@
                         <label class="nlp-strict-toggle" title="Modo Estricto: crea solo las columnas mencionadas explícitamente sin añadir columnas de plantilla">
                             <input id="nlp-strict-mode-toggle" type="checkbox">
                             <span id="nlp-strict-mode-label">Modo estricto (solo campos citados)</span>
+                        </label>
+                        <label class="nlp-strict-toggle" title="PK Natural (Académico): usa identificadores naturales del enunciado (codigo, dni, matricula) y PK compuestas en tablas asociativas/multivaluadas">
+                            <input id="nlp-natural-pk-toggle" type="checkbox" checked>
+                            <span id="nlp-natural-pk-label">PK Natural (Académico)</span>
                         </label>
                         <button id="btn-run-nlp-inference" class="btn btn-accent" type="button">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -976,15 +980,15 @@
             <span class="statusbar-sep"></span>
             <button id="btn-lang-toggle" class="statusbar-btn" type="button" title="Cambiar idioma / Switch language">ES · EN</button>
             <span class="statusbar-sep"></span>
-            <span class="statusbar-item">ChemySQL v1.8.2</span>
+            <span class="statusbar-item">ChemySQL v1.9.0</span>
         </div>
     </footer>
 
     <!-- Módulos JavaScript -->
-    <script src="/er_canvas.js?v=30"></script>
-    <script src="/relational_diagram.js?v=30"></script>
-    <script src="/tutor_module.js?v=30"></script>
-    <script src="/sql_editor.js?v=30"></script>
-    <script type="module" src="/app.js?v=30"></script>
+    <script src="/er_canvas.js?v=31"></script>
+    <script src="/relational_diagram.js?v=31"></script>
+    <script src="/tutor_module.js?v=31"></script>
+    <script src="/sql_editor.js?v=31"></script>
+    <script type="module" src="/app.js?v=31"></script>
 </body>
 </html>

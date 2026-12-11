@@ -1065,9 +1065,11 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         const promptEl = document.getElementById("nlp-prompt-input");
         const dbNameEl = document.getElementById("nlp-db-name-input");
         const strictEl = document.getElementById("nlp-strict-mode-toggle");
+        const naturalPkEl = document.getElementById("nlp-natural-pk-toggle");
         const text = promptEl ? promptEl.value.trim() : "";
         const dbName = dbNameEl ? dbNameEl.value.trim() : "";
         const strictMode = Boolean(strictEl && strictEl.checked);
+        const naturalPk = Boolean(naturalPkEl ? naturalPkEl.checked : true);
         const preserveDbName = Boolean(options && options.preserveDbName);
 
         if (!text) {
@@ -1083,6 +1085,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     db_name: dbName || null,
                     dialect: state.activeDialect,
                     strict_mode: strictMode,
+                    natural_pk: naturalPk,
                     preserve_db_name: preserveDbName,
                 }),
             });

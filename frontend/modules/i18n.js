@@ -292,4 +292,8 @@ export function applyLanguageToDOM(lang = "es") {
     if (strictLbl) {
         strictLbl.textContent = l === "en" ? "Strict mode (cited fields only)" : "Modo estricto (solo campos citados)";
     }
+    const natPkLbl = document.getElementById("nlp-natural-pk-label");
+    if (natPkLbl) {
+        natPkLbl.textContent = l === "en" ? "Natural PK (Academic)" : "PK Natural (Académico)";
+    }
 }
