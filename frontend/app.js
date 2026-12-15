@@ -18,6 +18,8 @@ import {
 import { exportExplorerTable, exportSQLResults } from "./modules/export_utils.js";
 import { LANG_STORAGE_KEY, applyLanguageToDOM, t } from "./modules/i18n.js";
 import { renderLiveSQLInspector, renderProfessionalInspector } from "./modules/inspector.js";
+import { SchemaTreeController } from "./modules/schema_tree.js";
+import { StructureDesignerController } from "./modules/structure_designer.js";
 import { SchemaUndoManager } from "./modules/undo_manager.js";
 
     const state = createInitialState();
@@ -27,6 +29,8 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
     let erCanvas = null;
     let relDiagram = null;
     let relDiagramDirty = false;
+    let schemaTree = null;
+    let structureDesigner = null;
     let tutorCtrl = null;
     let sqlEditor = null;
     let ddlEditor = null;
@@ -142,6 +146,134 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
             getSchemaContract: () => state.contract,
             onExecuteShortcut: () => applyDDLEditsToSchema(),
             onSaveShortcut: () => downloadDDLScript(),
+        });
+
+        const ensureDbLoaded = async (dbName) => {
+            if (dbName && (!state.contract || state.contract.db_name !== dbName)) {
+                await loadDatabaseProject(dbName);
+            }
+        };
+
+        structureDesigner = new StructureDesignerController({
+            container: document.getElementById("structure-designer-root"),
+            onSaveTable: async (updatedContract, tblName, deployNow) => {
+                if (schemaTree) schemaTree.invalidateCache(updatedContract.db_name);
+                await handleLocalSchemaMutation(updatedContract, true);
+                if (deployNow) {
+                    await approveAndDeploySchema(false);
+                }
+                if (schemaTree) schemaTree.expandActiveDb(updatedContract.db_name);
+                if (structureDesigner) {
+                    structureDesigner.setContract(state.contract, state.lang);
+                    structureDesigner.openEditTable(tblName);
+                }
+            },
+            onBrowseTable: async (tblName) => {
+                if (!state.contract) return;
+                if (!state.contract.is_deployed) {
+                    await approveAndDeploySchema(false);
+                }
+                state.explorer.activeTable = tblName;
+                state.explorer.page = 1;
+                activateCenterView("explorer");
+            },
+            onInsertRow: async (tblName) => {
+                if (!state.contract) return;
+                if (!state.contract.is_deployed) {
+                    await approveAndDeploySchema(false);
+                }
+                state.explorer.activeTable = tblName;
+                state.explorer.page = 1;
+                activateCenterView("explorer");
+                setTimeout(() => {
+                    document.getElementById("btn-toggle-insert-drawer")?.click();
+                }, 80);
+            },
+            onDropTable: (tblName) => {
+                requestDeleteTable(tblName);
+            },
+            onCreateDatabase: () => {
+                document.getElementById("btn-sidebar-new-project")?.click();
+            },
+        });
+
+        schemaTree = new SchemaTreeController({
+            container: document.getElementById("databases-list"),
+            filterInput: document.getElementById("schema-tree-filter"),
+            refreshBtn: document.getElementById("btn-tree-refresh"),
+            countBadge: document.getElementById("db-count-badge"),
+            onLoadDb: async (dbName) => {
+                await loadDatabaseProject(dbName);
+            },
+            onFetchDbSchema: async (dbName) => {
+                const res = await apiFetch(`/api/databases/${encodeURIComponent(dbName)}`);
+                return res.schema_contract;
+            },
+            onSelectTable: async (dbName, tblName) => {
+                await ensureDbLoaded(dbName);
+                const tbl = (state.contract?.tables || []).find((t) => t.name === tblName);
+                if (tbl) {
+                    handleElementSelected({ type: "table", table: tbl.name, data: tbl });
+                    activateRightTab("inspector");
+                }
+            },
+            onSelectColumn: async (dbName, tblName, colName) => {
+                await ensureDbLoaded(dbName);
+                const tbl = (state.contract?.tables || []).find((t) => t.name === tblName);
+                const col = (tbl?.columns || []).find((c) => c.name === colName);
+                if (col) {
+                    handleElementSelected({ type: "column", table: tblName, column: col.name, data: col });
+                    activateRightTab("inspector");
+                }
+            },
+            onSelectView: async (dbName, vwName) => {
+                await ensureDbLoaded(dbName);
+                const vw = (state.contract?.views || []).find((v) => v.name === vwName);
+                if (vw) {
+                    handleElementSelected({ type: "view", view: vw.name, data: vw });
+                    activateRightTab("inspector");
+                }
+            },
+            onOpenTableData: async (dbName, tblName) => {
+                await ensureDbLoaded(dbName);
+                state.explorer.activeTable = tblName;
+                state.explorer.page = 1;
+                activateCenterView("explorer");
+            },
+            onOpenTableStructure: async (dbName, tblName) => {
+                await ensureDbLoaded(dbName);
+                activateCenterView("structure");
+                if (structureDesigner) {
+                    structureDesigner.setContract(state.contract, state.lang);
+                    structureDesigner.openEditTable(tblName);
+                }
+            },
+            onCreateTable: async (dbName) => {
+                await ensureDbLoaded(dbName);
+                activateCenterView("structure");
+                if (structureDesigner) {
+                    structureDesigner.setContract(state.contract, state.lang);
+                    structureDesigner.openCreateTable("", 4);
+                }
+            },
+            onQuickSelect: async (dbName, tblName) => {
+                await ensureDbLoaded(dbName);
+                activateCenterView("sql");
+                activateSQLSubtab("dml");
+                setSQLCodeValue(`SELECT * FROM ${tblName} LIMIT 50;`);
+                await executeSQLQuery(false);
+            },
+            onCloneDb: async (dbName) => {
+                await cloneDatabaseProject(dbName);
+            },
+            onDeleteDb: (dbName) => {
+                requestDeleteProject(dbName);
+            },
+            onRefresh: async () => {
+                await refreshDatabasesList();
+                renderDatabasesSidebar();
+                showToast(state.lang === "en" ? "Schema tree refreshed." : "Árbol de esquemas actualizado.");
+            },
         });
 
         bindGlobalControls();
@@ -367,6 +499,15 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 relDiagramDirty = true;
             }
         }
+        if (structureDesigner) {
+            const structPane = document.getElementById("view-structure");
+            if (structPane && structPane.classList.contains("active")) {
+                structureDesigner.setContract(state.contract, state.lang);
+            } else {
+                structureDesigner.contract = state.contract;
+                structureDesigner.lang = state.lang;
+            }
+        }
         syncRelDiagToolbarButtons();
         renderAuditorAlerts();
         renderInspectorEditor();
@@ -437,106 +578,9 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
     }
 
     function renderDatabasesSidebar() {
-        const listEl = document.getElementById("databases-list");
-        const countEl = document.getElementById("db-count-badge");
-        if (!listEl) return;
-
-        const isActiveUnsavedDraft =
-            state.contract &&
-            !state.contract.is_deployed &&
-            !state.databases.some((d) => d.db_name === state.contract.db_name);
-
-        const totalShown = state.databases.length + (isActiveUnsavedDraft ? 1 : 0);
-        if (countEl) countEl.textContent = String(totalShown);
-
-        let html = "";
-
-        if (isActiveUnsavedDraft) {
-            const draftTitle = state.contract.title || state.contract.db_name;
-            html += `
-                <div class="db-item-card active" title="${escapeHtml(state.contract.db_name)}.db (Boceto sin guardar en disco)">
-                    <div class="db-item-top">
-                        <div class="db-item-title-cluster">
-                            <svg class="db-item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                                <ellipse cx="12" cy="5" rx="8" ry="3"></ellipse>
-                                <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"></path>
-                            </svg>
-                            <span class="db-item-name">${escapeHtml(draftTitle)}</span>
-                        </div>
-                        <span class="tab-badge-amber">Boceto</span>
-                    </div>
-                </div>
-            `;
+        if (schemaTree) {
+            schemaTree.render(state.databases, state.contract, state.lang);
         }
-
-        html += state.databases
-            .map((db) => {
-                const displayTitle = db.title || db.db_name;
-                const isActive = state.contract && state.contract.db_name === db.db_name;
-                return `
-                    <div class="db-item-card ${isActive ? "active" : ""}" data-open-db="${escapeHtml(
-                    db.db_name
-                )}" title="${escapeHtml(displayTitle)} (${escapeHtml(db.db_name)}.db)">
-                        <div class="db-item-top">
-                            <div class="db-item-title-cluster">
-                                <svg class="db-item-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                                    <ellipse cx="12" cy="5" rx="8" ry="3"></ellipse>
-                                    <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"></path>
-                                </svg>
-                                <span class="db-item-name">${escapeHtml(displayTitle)}</span>
-                            </div>
-                            <div class="db-item-actions">
-                                <button type="button" class="btn-clone-inline" data-clone-db="${escapeHtml(
-                                    db.db_name
-                                )}" title="Clonar como nueva versión independiente (_v2)" aria-label="Clonar proyecto ${escapeHtml(displayTitle)}">
-                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                                    </svg>
-                                </button>
-                                <button type="button" class="btn-delete-inline" data-delete-db="${escapeHtml(
-                                    db.db_name
-                                )}" title="Eliminar proyecto '${escapeHtml(displayTitle)}'" aria-label="Eliminar proyecto ${escapeHtml(displayTitle)}">
-                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                                        <polyline points="3 6 5 6 21 6"></polyline>
-                                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
-                                    </svg>
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                `;
-            })
-            .join("");
-
-        if (!html) {
-            html = `<div class="sidebar-helper-text" style="padding:8px 4px;">No hay proyectos en esta carpeta. Pulsa <strong>+ Nuevo</strong> para crear uno.</div>`;
-        }
-
-        listEl.innerHTML = html;
-
-        listEl.querySelectorAll("[data-open-db]").forEach((card) => {
-            card.addEventListener("click", () => {
-                const targetDb = card.getAttribute("data-open-db");
-                if (targetDb) loadDatabaseProject(targetDb);
-            });
-        });
-
-        listEl.querySelectorAll("[data-clone-db]").forEach((btn) => {
-            btn.addEventListener("click", async (e) => {
-                e.stopPropagation();
-                const targetDb = btn.getAttribute("data-clone-db");
-                if (targetDb) await cloneDatabaseProject(targetDb);
-            });
-        });
-
-        listEl.querySelectorAll("[data-delete-db]").forEach((btn) => {
-            btn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                const targetDb = btn.getAttribute("data-delete-db");
-                if (targetDb) requestDeleteProject(targetDb);
-            });
-        });
     }
 
     async function cloneDatabaseProject(sourceDbName) {
@@ -2166,6 +2210,8 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         document.getElementById("view-canvas").classList.toggle("active", viewName === "canvas");
         const relPane = document.getElementById("view-relational");
         if (relPane) relPane.classList.toggle("active", viewName === "relational");
+        const structPane = document.getElementById("view-structure");
+        if (structPane) structPane.classList.toggle("active", viewName === "structure");
         document.getElementById("view-explorer").classList.toggle("active", viewName === "explorer");
         document.getElementById("view-sql").classList.toggle("active", viewName === "sql");
 
@@ -2173,6 +2219,9 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
             relDiagram.render(state.contract);
             relDiagramDirty = false;
             setTimeout(() => relDiagram.fitToViewport(), 30);
+        }
+        if (viewName === "structure" && structureDesigner && state.contract) {
+            structureDesigner.setContract(state.contract, state.lang);
         }
         if (viewName === "explorer" && state.contract && state.contract.is_deployed) {
             loadExplorerTableRows();

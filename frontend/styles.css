@@ -3615,3 +3615,442 @@ html[data-viewport="mobile"] body {
     line-height: 1.45;
     color: var(--text-secondary);
 }
+
+/* =========================================================================
+   NAVEGADOR EN ÁRBOL DE ESQUEMAS (ESTILO MySQL WORKBENCH)
+   ========================================================================= */
+.tree-filter-bar {
+    position: relative;
+    display: flex;
+    align-items: center;
+    margin-bottom: 8px;
+}
+
+.tree-filter-icon {
+    position: absolute;
+    left: 9px;
+    color: var(--text-muted);
+    pointer-events: none;
+}
+
+.tree-filter-input {
+    width: 100%;
+    padding: 5px 8px 5px 27px;
+    font-size: 12px;
+    color: var(--text-primary);
+    background: var(--bg-input, var(--bg-elevated));
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    outline: none;
+    transition: border-color 0.15s ease;
+}
+
+.tree-filter-input:focus {
+    border-color: var(--accent-cyan);
+}
+
+.schema-tree-root {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12.5px;
+    user-select: none;
+}
+
+.tree-db-group {
+    border-radius: 6px;
+}
+
+.tree-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 25px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+
+.tree-row:hover {
+    background: var(--bg-hover, rgba(148, 163, 184, 0.12));
+    color: var(--text-primary);
+}
+
+.tree-row-db {
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.tree-row-db.active {
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--accent-cyan);
+    font-weight: 600;
+}
+
+.tree-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.tree-chevron {
+    transition: transform 0.14s ease;
+}
+
+.tree-chevron.open {
+    transform: rotate(90deg);
+}
+
+.tree-icon {
+    flex-shrink: 0;
+    opacity: 0.85;
+}
+
+.tree-icon-db {
+    color: var(--accent-cyan);
+}
+
+.tree-icon-table {
+    color: var(--accent-emerald);
+}
+
+.tree-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tree-count {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    padding: 0 4px;
+}
+
+.tree-meta {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    font-family: var(--font-mono, monospace);
+    flex-shrink: 0;
+}
+
+.tree-children {
+    margin-left: 11px;
+    padding-left: 7px;
+    border-left: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.tree-empty-leaf {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    padding: 3px 8px;
+}
+
+.tree-row-actions {
+    display: none;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+}
+
+.tree-row:hover .tree-row-actions {
+    display: flex;
+}
+
+.tree-act-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 19px;
+    height: 19px;
+    padding: 0 4px;
+    font-size: 10px;
+    font-weight: 600;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.tree-act-btn:hover {
+    color: var(--accent-cyan);
+    border-color: var(--accent-cyan);
+}
+
+.tree-act-danger:hover {
+    color: var(--accent-rose, #f43f5e);
+    border-color: var(--accent-rose, #f43f5e);
+}
+
+.tree-badge-pk,
+.tree-badge-fk,
+.tree-badge-uq,
+.tree-badge-vw {
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 3px;
+    flex-shrink: 0;
+    font-family: var(--font-mono, monospace);
+}
+
+.tree-badge-pk {
+    background: rgba(245, 158, 11, 0.18);
+    color: #f59e0b;
+}
+
+.tree-badge-fk {
+    background: rgba(99, 102, 241, 0.18);
+    color: #818cf8;
+}
+
+.tree-badge-uq {
+    background: rgba(16, 185, 129, 0.18);
+    color: #10b981;
+}
+
+.tree-badge-vw {
+    background: rgba(56, 189, 248, 0.18);
+    color: #38bdf8;
+}
+
+.tree-badge-col {
+    width: 16px;
+    text-align: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+/* =========================================================================
+   DISEÑADOR DE ESTRUCTURA Y TABLAS (ESTILO phpMyAdmin)
+   ========================================================================= */
+.pma-root {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-canvas, var(--bg-primary));
+}
+
+.pma-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 16px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.pma-toolbar-left,
+.pma-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.pma-scroll-body {
+    flex: 1;
+    overflow: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.pma-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.pma-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.pma-card-head h3 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.pma-overview-table,
+.pma-grid-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+}
+
+.pma-overview-table th,
+.pma-grid-table th {
+    text-align: left;
+    padding: 8px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+}
+
+.pma-overview-table td,
+.pma-grid-table td {
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    vertical-align: middle;
+}
+
+.pma-overview-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+.pma-create-inline-form,
+.pma-designer-header {
+    display: flex;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.pma-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+    min-width: 180px;
+}
+
+.pma-field-sm {
+    flex: 0 0 150px;
+    min-width: 120px;
+}
+
+.pma-field span {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.pma-add-cols-cluster {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.pma-grid-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+}
+
+.pma-input,
+.pma-select {
+    width: 100%;
+    padding: 5px 7px;
+    font-size: 12px;
+    color: var(--text-primary);
+    background: var(--bg-input, var(--bg-elevated));
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    outline: none;
+}
+
+.pma-input:focus,
+.pma-select:focus {
+    border-color: var(--accent-cyan);
+}
+
+.pma-def-wrap,
+.pma-fk-wrap {
+    display: flex;
+    gap: 4px;
+}
+
+.pma-center {
+    text-align: center;
+}
+
+.pma-row-ops {
+    display: flex;
+    justify-content: flex-end;
+    gap: 4px;
+}
+
+.pma-sql-preview {
+    margin: 0;
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    color: var(--accent-cyan);
+    overflow-x: auto;
+    white-space: pre-wrap;
+}
+
+.pma-footer-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-top: 6px;
+}
+
+.btn-primary-sm {
+    padding: 6px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    border-radius: 6px;
+    border: none;
+    background: var(--accent-emerald, #10b981);
+    color: #fff;
+    cursor: pointer;
+    transition: opacity 0.15s ease;
+}
+
+.btn-primary-sm:hover {
+    opacity: 0.92;
+}
+
+.btn-tool-danger,
+.btn-xs-danger {
+    color: var(--accent-rose, #f43f5e);
+}
+
+.pma-empty {
+    padding: 32px;
+    text-align: center;
+    color: var(--text-muted);
+}

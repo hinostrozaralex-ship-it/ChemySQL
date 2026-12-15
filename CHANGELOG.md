@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de **ChemySQL** se documentan en este archivo.
 
+## [1.11.0] - 2026-12-15
+
+### Añadido
+* **Navegador en Árbol de Esquemas (estilo MySQL Workbench):**
+  * Nuevo árbol desplegable en la barra izquierda (`Esquemas (BD)`) con filtro en tiempo real (`Filtrar objetos...`), carga perezosa de esquemas inactivos y jerarquía completa `BD → Tablas → Columnas / Índices / Claves Foráneas` y `Vistas`.
+  * Acciones rápidas en hover sobre cada BD y tabla: `+` (Nueva tabla), **Ver datos**, **Estructura**, **`SELECT *`** rápido en el Editor SQL, **Clonar** y **Eliminar**.
+* **Pestaña central `Estructura` y Creador de Tablas (estilo phpMyAdmin):**
+  * Vista general de tablas de la BD con asistente rápido **"Crear nueva tabla"** (`Nombre` + `Número de columnas`).
+  * Rejilla visual tipo hoja de cálculo para definir o editar columnas (`Nombre`, `Tipo`, `Longitud/Valores`, `Predeterminado`, `NULL`, `Índice PRIMARY/UNIQUE/INDEX`, `A_I`, **Clave Foránea con `ON DELETE`**, reordenar y `+ Añadir N columnas`).
+  * Botón **`Previsualizar SQL`** antes de guardar, **`Guardar Borrador`** y **`Guardar y Desplegar`** directo en SQLite, más salto en 1 clic a **Examinar Datos** e **`+ Insertar Fila`** en el Explorador.
+
 ## [1.10.0] - 2026-12-15
 
 ### Añadido
