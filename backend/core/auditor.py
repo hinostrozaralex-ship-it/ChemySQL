@@ -1111,7 +1111,16 @@ class ProactiveAuditor:
         if action == "add_primary_key":
             tbl_name = payload["table"]
             tbl = table_map[tbl_name]
-            tbl.columns.insert(0, build_column("id", f"Identificador único de {tbl_name}", is_pk=True))
+            existing_id = next((c for c in tbl.columns if c.name.lower() == "id"), None)
+            if existing_id:
+                existing_id.is_pk = True
+                existing_id.nullable = False
+                if "INT" in existing_id.data_type.upper():
+                    existing_id.auto_increment = True
+                tbl.primary_key = [existing_id.name]
+            else:
+                tbl.columns.insert(0, build_column("id", f"Identificador único de {tbl_name}", is_pk=True))
+                tbl.primary_key = ["id"]
             summary = f"Se inyectó la clave primaria subrogada 'id' en la tabla '{tbl_name}'."
 
         elif action == "normalize_1fn":
@@ -1176,7 +1185,9 @@ class ProactiveAuditor:
 
         elif action in ("change_type_decimal", "change_type_date", "sync_fk_type"):
             tbl = table_map[payload["table"]]
-            col = next(c for c in tbl.columns if c.name == payload["column"])
+            col = next((c for c in tbl.columns if c.name == payload["column"]), None)
+            if not col:
+                raise ValueError(f"Columna '{payload['column']}' no encontrada en '{tbl.name}'.")
             old_type = col.data_type
             col.data_type = payload["new_type"]
             col.length = None
@@ -1191,7 +1202,9 @@ class ProactiveAuditor:
 
         elif action == "widen_password_hash":
             tbl = table_map[payload["table"]]
-            col = next(c for c in tbl.columns if c.name == payload["column"])
+            col = next((c for c in tbl.columns if c.name == payload["column"]), None)
+            if not col:
+                raise ValueError(f"Columna '{payload['column']}' no encontrada en '{tbl.name}'.")
             col.data_type = "VARCHAR"
             col.length = 255
             col.nullable = False
@@ -1199,20 +1212,26 @@ class ProactiveAuditor:
 
         elif action == "add_unique_constraint":
             tbl = table_map[payload["table"]]
-            col = next(c for c in tbl.columns if c.name == payload["column"])
+            col = next((c for c in tbl.columns if c.name == payload["column"]), None)
+            if not col:
+                raise ValueError(f"Columna '{payload['column']}' no encontrada en '{tbl.name}'.")
             col.is_unique = True
             summary = f"Se añadió la restricción UNIQUE sobre '{tbl.name}.{col.name}'."
 
         elif action == "add_non_negative_check":
             tbl = table_map[payload["table"]]
-            col = next(c for c in tbl.columns if c.name == payload["column"])
+            col = next((c for c in tbl.columns if c.name == payload["column"]), None)
+            if not col:
+                raise ValueError(f"Columna '{payload['column']}' no encontrada en '{tbl.name}'.")
             col.check_constraint = f"{col.name} >= 0"
             summary = f"Se añadió la regla de dominio CHECK ({col.name} >= 0) en '{tbl.name}.{col.name}'."
 
         elif action == "change_on_delete_restrict":
             rel_id = payload["relation_id"]
             parent_tbl_name = payload["parent_table"]
-            rel = next(r for r in contract.relations if r.id == rel_id)
+            rel = next((r for r in contract.relations if r.id == rel_id), None)
+            if not rel:
+                raise ValueError(f"Relación '{rel_id}' no encontrada en el esquema.")
             rel.on_delete = "RESTRICT"
             # Añadir columnas de borrado lógico a la tabla padre si no las tiene
             if parent_tbl_name in table_map:
@@ -1244,14 +1263,20 @@ class ProactiveAuditor:
             "add_primary_key",
         }
         applied: List[str] = []
+        attempted_ids: Set[str] = set()
         self.audit_schema(contract)
-        for _ in range(30):
+        for _ in range(100):
             target = next(
-                (a for a in contract.audit_alerts if a.auto_fix_action in safe_actions),
+                (
+                    a
+                    for a in contract.audit_alerts
+                    if a.auto_fix_action in safe_actions and a.id not in attempted_ids
+                ),
                 None,
             )
             if not target:
                 break
+            attempted_ids.add(target.id)
             contract, msg = self.apply_auto_fix(contract, target.id)
             applied.append(msg)
         return contract, len(applied), applied
@@ -1297,11 +1322,20 @@ class ProactiveAuditor:
             pos += m_as.end()
             depth = 1
             in_sq = False
+            in_dq = False
             while pos < n and depth > 0:
                 ch = s[pos]
-                if ch == "'":
+                if ch == "'" and not in_dq:
+                    if in_sq and pos + 1 < n and s[pos + 1] == "'":
+                        pos += 2
+                        continue
                     in_sq = not in_sq
-                elif not in_sq:
+                elif ch == '"' and not in_sq:
+                    if in_dq and pos + 1 < n and s[pos + 1] == '"':
+                        pos += 2
+                        continue
+                    in_dq = not in_dq
+                elif not in_sq and not in_dq:
                     if ch == "(":
                         depth += 1
                     elif ch == ")":
@@ -1330,14 +1364,49 @@ class ProactiveAuditor:
         upper_sql = main_stmt.upper()
         first_token = upper_sql.split()[0] if upper_sql.split() else ""
 
+        def _strip_literals_and_subqueries(stmt_in: str) -> str:
+            """Reemplaza literales de cadena y contenido entre paréntesis para evaluar WHERE solo a nivel superior."""
+            out: List[str] = []
+            depth = 0
+            in_sq = False
+            i = 0
+            n = len(stmt_in)
+            while i < n:
+                ch = stmt_in[i]
+                if ch == "'":
+                    if in_sq and i + 1 < n and stmt_in[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_sq = not in_sq
+                    out.append(" ")
+                elif not in_sq:
+                    if ch == "(":
+                        depth += 1
+                        out.append(" ")
+                    elif ch == ")":
+                        depth = max(0, depth - 1)
+                        out.append(" ")
+                    elif depth == 0:
+                        out.append(ch)
+                i += 1
+            return "".join(out)
+
+        top_level_stmt = _strip_literals_and_subqueries(main_stmt)
+        trivial_where_pat = (
+            r"\bWHERE\s+(?:(\d+)\s*=\s*\1|TRUE|NOT\s+FALSE|1(?:\s*;?\s*$))(?:\s|$|;)"
+            r"|\bOR\s+(?:(\d+)\s*=\s*\2|TRUE|NOT\s+FALSE)\b"
+        )
+
         # 1. UPDATE sin WHERE
         if first_token == "UPDATE":
-            m_tbl = re.match(r"^UPDATE\s+[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?", main_stmt, flags=re.IGNORECASE)
-            target_table = m_tbl.group(1) if m_tbl else "desconocida"
-            has_where = bool(re.search(r"\bWHERE\b\s+.+", main_stmt, flags=re.IGNORECASE | re.DOTALL))
-            trivial_where = bool(
-                re.search(r"\bWHERE\s+(?:1\s*=\s*1|TRUE)\b|\bOR\s+(?:1\s*=\s*1|TRUE)\b", main_stmt, flags=re.IGNORECASE)
+            m_tbl = re.match(
+                r"^UPDATE\s+(?:OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\s+)?[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?",
+                main_stmt,
+                flags=re.IGNORECASE,
             )
+            target_table = m_tbl.group(1) if m_tbl else "desconocida"
+            has_where = bool(re.search(r"\bWHERE\b\s+\S+", top_level_stmt, flags=re.IGNORECASE | re.DOTALL))
+            trivial_where = bool(re.search(trivial_where_pat, top_level_stmt, flags=re.IGNORECASE))
             if not has_where or trivial_where:
                 return {
                     "is_dangerous": True,
@@ -1355,10 +1424,8 @@ class ProactiveAuditor:
         if first_token == "DELETE":
             m_tbl = re.search(r"\bFROM\s+[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?", main_stmt, flags=re.IGNORECASE)
             target_table = m_tbl.group(1) if m_tbl else "desconocida"
-            has_where = bool(re.search(r"\bWHERE\b\s+.+", main_stmt, flags=re.IGNORECASE | re.DOTALL))
-            trivial_where = bool(
-                re.search(r"\bWHERE\s+(?:1\s*=\s*1|TRUE)\b|\bOR\s+(?:1\s*=\s*1|TRUE)\b", main_stmt, flags=re.IGNORECASE)
-            )
+            has_where = bool(re.search(r"\bWHERE\b\s+\S+", top_level_stmt, flags=re.IGNORECASE | re.DOTALL))
+            trivial_where = bool(re.search(trivial_where_pat, top_level_stmt, flags=re.IGNORECASE))
             if not has_where or trivial_where:
                 return {
                     "is_dangerous": True,
@@ -1372,23 +1439,33 @@ class ProactiveAuditor:
                     ),
                 }
 
-        # 3. DROP TABLE o TRUNCATE
+        # 3. DROP TABLE/VIEW/INDEX o TRUNCATE
         if first_token in ("DROP", "TRUNCATE"):
-            m_tbl = re.search(
-                r"\b(?:TABLE\s+(?:IF\s+EXISTS\s+)?|TRUNCATE\s+(?:TABLE\s+)?)[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?",
+            m_obj = re.search(
+                r"\b(TABLE|VIEW|INDEX|TRIGGER)\s+(?:IF\s+EXISTS\s+)?[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?",
                 main_stmt,
                 flags=re.IGNORECASE,
             )
-            target_table = m_tbl.group(1) if m_tbl else "desconocida"
+            if m_obj:
+                obj_kind = m_obj.group(1).upper()
+                target_table = m_obj.group(2)
+            else:
+                m_trunc = re.search(
+                    r"\bTRUNCATE\s+(?:TABLE\s+)?[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?",
+                    main_stmt,
+                    flags=re.IGNORECASE,
+                )
+                obj_kind = "TABLE"
+                target_table = m_trunc.group(1) if m_trunc else "desconocida"
             return {
                 "is_dangerous": True,
-                "statement_type": f"{first_token}_TABLE",
+                "statement_type": f"{first_token}_{obj_kind}",
                 "target_table": target_table,
                 "risk_level": "critical",
-                "title": f"Escudo Anti-Desastres: Operación destructiva {first_token} sobre '{target_table}'",
+                "title": f"Escudo Anti-Desastres: Operación destructiva {first_token} {obj_kind} sobre '{target_table}'",
                 "reason": (
-                    f"Estás a punto de destruir la estructura y todos los datos de la tabla '{target_table}' "
-                    "junto con las referencias de integridad dependientes."
+                    f"Estás a punto de destruir el objeto {obj_kind} '{target_table}' "
+                    "y sus datos o referencias de integridad dependientes."
                 ),
             }
 
@@ -1423,7 +1500,11 @@ class ProactiveAuditor:
 
         # Extraer columnas usadas en WHERE, ON y ORDER BY
         candidate_cols_by_table: Dict[str, List[str]] = {}
-        for m in re.finditer(r"\b(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z0-9_]+)\s*(?:=|>|<|>=|<=|LIKE|IN|BETWEEN)\b", cleaned_sql, flags=re.IGNORECASE):
+        for m in re.finditer(
+            r"\b(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z0-9_]+)\s*(?:>=|<=|<>|!=|=|>|<|\b(?:LIKE|IN|BETWEEN)\b)",
+            cleaned_sql,
+            flags=re.IGNORECASE,
+        ):
             prefix = (m.group(1) or "").lower()
             col_name = m.group(2).lower()
             if col_name in ("id", "1", "true", "false"):
@@ -1462,7 +1543,7 @@ class ProactiveAuditor:
                             "table": scanned_table,
                             "column": suggested_col,
                             "index_name": idx_name,
-                            "ddl": f"CREATE INDEX IF NOT EXISTS {idx_name} ON {scanned_table} ({suggested_col});",
+                            "ddl": f'CREATE INDEX IF NOT EXISTS "{idx_name}" ON "{scanned_table}" ("{suggested_col}");',
                             "plan_detail": detail,
                             "message": (
                                 f"Escaneo completo detectado (`{detail}`) al filtrar u ordenar por `{scanned_table}.{suggested_col}`. "

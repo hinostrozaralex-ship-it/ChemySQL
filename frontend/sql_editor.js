@@ -102,12 +102,18 @@ class SQLCodeEditorController {
 
         this.textarea.addEventListener("click", () => {
             this.hidePopup();
-            this.refreshHighlight();
+            const nextGhost = this._computeLineSuggestion();
+            if (nextGhost !== this.ghostText) {
+                this.refreshHighlight();
+            }
         });
 
         this.textarea.addEventListener("keyup", (e) => {
             if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
-                this.refreshHighlight();
+                const nextGhost = this._computeLineSuggestion();
+                if (nextGhost !== this.ghostText) {
+                    this.refreshHighlight();
+                }
                 if (["ArrowUp", "ArrowDown"].includes(e.key)) {
                     this._keepActiveLineCentered();
                 }
@@ -833,15 +839,15 @@ class SQLCodeEditorController {
         // Números
         escaped = escaped.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="hl-number">$1</span>');
 
-        // Restaurar comentarios y cadenas
+        // Restaurar comentarios y cadenas usando callback para evitar interpretación de patrones '$&', '$1', etc.
         placeholders.forEach((html, i) => {
-            escaped = escaped.replace(`___SQLTOK_${i}___`, html);
+            escaped = escaped.replace(`___SQLTOK_${i}___`, () => html);
         });
         return escaped;
     }
 
     _escape(str) {
-        return String(str || "")
+        return String(str === null || str === undefined ? "" : str)
             .replace(/&/g, "&amp;")
             .replace(/</g, "&lt;")
             .replace(/>/g, "&gt;")

@@ -227,13 +227,13 @@ class AutoFixRequest(BaseModel):
 class DeploySchemaRequest(BaseModel):
     schema_contract: MasterSchemaContract
     populate_mock_data: bool = False
-    mock_rows_per_table: int = 12
+    mock_rows_per_table: int = Field(default=12, ge=1, le=500)
     confirmed_destructive_migration: bool = False
 
 
 class MockDataRequest(BaseModel):
     db_name: str
-    rows_per_table: int = 15
+    rows_per_table: int = Field(default=15, ge=1, le=500)
 
 
 class QueryExecutionRequest(BaseModel):
@@ -242,8 +242,8 @@ class QueryExecutionRequest(BaseModel):
     confirmed_dangerous: bool = False
     allow_db_switch: Optional[Literal["stay", "switch"]] = None
     update_mode: bool = False
-    page: int = 1
-    page_size: int = 50
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=50, ge=1, le=1000)
 
 
 class CellUpdateRequest(BaseModel):
@@ -323,3 +323,9 @@ class CloneProjectRequest(BaseModel):
     source_db_name: str
     new_db_name: Optional[str] = None
     new_title: Optional[str] = None
+
+
+class ImportSQLRequest(BaseModel):
+    sql_content: str
+    filename: str = "importado.sql"
+    db_name: Optional[str] = None

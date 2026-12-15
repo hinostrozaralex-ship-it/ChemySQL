@@ -79,12 +79,12 @@ class TutorController {
                         <p>${
                             tbl.is_associative
                                 ? `Es una Tabla Asociativa (Intermedia) que resuelve una relación Muchos-a-Muchos (N:M). Contiene claves foráneas hacia las tablas que conecta para evitar duplicar filas.`
-                                : `Es una Entidad Sustantiva del dominio. Su clave primaria '${pkCol ? pkCol.name : "id"}' garantiza que cada registro sea único.`
+                                : `Es una Entidad Sustantiva del dominio. Su clave primaria '${this._escape(pkCol ? pkCol.name : "id")}' garantiza que cada registro sea único.`
                         }</p>
                         ${
                             fkCols.length > 0
                                 ? `<p><strong>Vínculos salientes (${fkCols.length}):</strong> Depende de ${fkCols
-                                      .map((f) => `${f.fk_target_table} (vía ${f.name})`)
+                                      .map((f) => `${this._escape(f.fk_target_table)} (vía ${this._escape(f.name)})`)
                                       .join(", ")}.</p>`
                                 : `<p><strong>Tabla Maestra / Independiente:</strong> No posee claves foráneas hacia otras tablas; otras tablas dependen de ella.</p>`
                         }
@@ -163,10 +163,10 @@ class TutorController {
                         <strong>Política ON DELETE ${this._escape(rel.on_delete)}:</strong>
                         <p>${
                             rel.on_delete === "RESTRICT"
-                                ? `Protección activa (RESTRICT): el motor SQLite impedirá borrar un registro de '${rel.target_table}' si todavía tiene registros asociados en '${rel.source_table}'.`
+                                ? `Protección activa (RESTRICT): el motor SQLite impedirá borrar un registro de '${this._escape(rel.target_table)}' si todavía tiene registros asociados en '${this._escape(rel.source_table)}'.`
                                 : rel.on_delete === "CASCADE"
-                                ? `Borrado en cascada (CASCADE): al borrar una fila padre en '${rel.target_table}', se destruirán automáticamente todas las filas hijas asociadas en '${rel.source_table}'.`
-                                : `Anulación de referencia (SET NULL): si se elimina el registro padre en '${rel.target_table}', la columna '${rel.source_column}' quedará en NULL.`
+                                ? `Borrado en cascada (CASCADE): al borrar una fila padre en '${this._escape(rel.target_table)}', se destruirán automáticamente todas las filas hijas asociadas en '${this._escape(rel.source_table)}'.`
+                                : `Anulación de referencia (SET NULL): si se elimina el registro padre en '${this._escape(rel.target_table)}', la columna '${this._escape(rel.source_column)}' quedará en NULL.`
                         }</p>
                     </div>
                 </div>

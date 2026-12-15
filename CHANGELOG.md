@@ -2,6 +2,22 @@
 
 Todos los cambios relevantes de **ChemySQL** se documentan en este archivo.
 
+## [1.10.0] - 2026-12-15
+
+### Añadido
+* **Importador universal de bases de datos y volcados SQL multi-motor:**
+  * Importación directa (botón **Importar BD / .sql**, **Drag & Drop** o **Abrir con ChemySQL** en Windows) desde **MySQL / MariaDB / XAMPP / phpMyAdmin**, **PostgreSQL (`pg_dump` incluyendo `COPY ... FROM stdin`)**, **SQL Server (T-SQL / `[dbo].[tabla]` / `IDENTITY` / `GO`)**, **Oracle (`VARCHAR2`, `NUMBER`, `CLOB`, `SYSDATE`)**, **SQLite** (`.db`/`.sqlite`/`.sqlite3`/`.db3`/`.s3db`) y **backups comprimidos `.sql.gz` y `.zip`**.
+  * Autodetección automática por contenido y dialecto origen, cargando al instante el **Lienzo ER**, **Diagrama Relacional (Chen/Tablas)**, **Explorador de Datos** y **Editor SQL**.
+  * Registro ampliado en el instalador Windows (`Inno Setup`) para todas las extensiones SQL y SQLite.
+
+### Seguridad, correcciones y rendimiento
+* **Endurecimiento del motor SQLite y Auditor:**
+  * `set_authorizer` (bloqueo de `ATTACH`/`DETACH DATABASE`) y `set_progress_handler` (límite anti-DoS) en consultas y parser DDL; protección de la carpeta reservada `backups`; backups seguros con `sqlite3.Connection.backup()` y escrituras JSON atómicas.
+  * Corregidos bypasses del Escudo Anti-Desastres (`WHERE` en cadenas/subconsultas, `WHERE 2=2`, `UPDATE OR IGNORE`, `DROP VIEW`), regex de recomendación de índices en `analyze_query_plan`, `split_sql_statements` (triggers `BEGIN...END`, backticks, `[...]`), CTEs DML en transacciones y morfología `to_singular`.
+* **Correcciones y rendimiento en Frontend:**
+  * Corregido el arrastre de tablas/vistas en el Lienzo ER (evitando destruir nodos DOM en `mousedown`), relaciones reflexivas en cualquier orientación y restauración de leyenda/estado en `relational_diagram.js`, cierre de XSS en `tutor_module.js`, soporte de PK naturales en el constructor de relaciones y edición inline de celdas en el Explorador.
+  * Caché por `mtime` en `list_databases()`, renderizado perezoso del Diagrama Relacional, resaltado SQL sin reconstrucción al mover el cursor, Undo inteligente de maquetación sin invalidar `is_deployed` e i18n ES/EN completo en barra de estado.
+
 ## [1.9.1] - 2026-12-11
 
 ### Mejorado

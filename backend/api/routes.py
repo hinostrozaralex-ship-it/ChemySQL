@@ -26,6 +26,7 @@ from backend.core.schema_model import (
     ExportFullSQLRequest,
     ExportProjectRequest,
     ImportProjectRequest,
+    ImportSQLRequest,
     MasterSchemaContract,
     MockDataRequest,
     NLPInferenceRequest,
@@ -52,6 +53,7 @@ else:
 
 engine = DatabaseEngine(WORKSPACES_DIR, config_path=CONFIG_PATH)
 NATIVE_WINDOW: Any = None
+STARTUP_FILE_PATH: Optional[str] = None
 ALLOWED_SQL_PATHS: Set[Path] = set()
 router = APIRouter(prefix="/api")
 
@@ -159,22 +161,236 @@ def select_workspace_folder(payload: Optional[WorkspaceSelectRequest] = None) ->
 
 @router.post("/workspace/open-folder")
 def open_workspace_in_explorer() -> Dict[str, Any]:
-    """Abre la carpeta de proyectos conectada directamente en el Explorador de Archivos de Windows."""
+    """Abre la carpeta de proyectos conectada directamente en el Explorador de Archivos del sistema."""
     try:
+        import subprocess
         folder = engine.workspaces_dir
         folder.mkdir(parents=True, exist_ok=True)
         if hasattr(os, "startfile"):
             os.startfile(str(folder))  # type: ignore[attr-defined]
-        return {"opened": True, "workspaces_dir": str(folder)}
+            return {"opened": True, "workspaces_dir": str(folder)}
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(folder)])
+            return {"opened": True, "workspaces_dir": str(folder)}
+        if sys.platform.startswith("linux"):
+            subprocess.Popen(["xdg-open", str(folder)])
+            return {"opened": True, "workspaces_dir": str(folder)}
+        return {"opened": False, "workspaces_dir": str(folder)}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"No se pudo abrir la carpeta en el explorador: {exc}") from exc
 
 
+SQL_DUMP_EXTENSIONS = {
+    ".sql",
+    ".mysql",
+    ".mariadb",
+    ".pgsql",
+    ".psql",
+    ".postgres",
+    ".tsql",
+    ".mssql",
+    ".sqlserver",
+    ".ora",
+    ".oracle",
+    ".plsql",
+    ".ddl",
+    ".dml",
+    ".dump",
+    ".txt",
+}
+SQLITE_DB_EXTENSIONS = {".db", ".sqlite", ".sqlite3", ".db3", ".s3db", ".sl3"}
+
+
+def _read_text_auto_encoding(file_path: Path) -> str:
+    return _decode_text_bytes(file_path.read_bytes())
+
+
+def _decode_text_bytes(raw_bytes: bytes) -> str:
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw_bytes.decode("latin-1", errors="replace")
+
+
+def _unwrap_compressed_payload(raw_bytes: bytes, filename: str, max_bytes: int = 50 * 1024 * 1024) -> tuple[bytes, str]:
+    """Descomprime automáticamente archivos .sql.gz / .gz y .zip (con límite de seguridad contra zip-bombs)."""
+    import gzip
+    import io
+    import zipfile
+
+    # GZIP (ej. backup.sql.gz de phpMyAdmin / mysqldump / pg_dump)
+    if raw_bytes.startswith(b"\x1f\x8b"):
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+            decompressed = gz.read(max_bytes + 1)
+        if len(decompressed) > max_bytes:
+            raise ValueError("El archivo comprimido .gz excede el tamaño máximo permitido (50 MB).")
+        inner_name = filename[:-3] if filename.lower().endswith(".gz") else f"{filename}.sql"
+        return decompressed, inner_name
+
+    # ZIP (ej. export.zip que contiene uno o varios .sql / .db / .chemysql)
+    if raw_bytes.startswith(b"PK\x03\x04"):
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            candidates = [
+                info
+                for info in zf.infolist()
+                if not info.is_dir() and not Path(info.filename).name.startswith(".")
+            ]
+            if not candidates:
+                raise ValueError("El archivo .zip no contiene ningún archivo importable.")
+            preferred_exts = SQL_DUMP_EXTENSIONS | SQLITE_DB_EXTENSIONS | {".chemysql", ".json"}
+            chosen = next(
+                (info for info in candidates if Path(info.filename).suffix.lower() in preferred_exts),
+                candidates[0],
+            )
+            if chosen.file_size > max_bytes:
+                raise ValueError("El archivo dentro del .zip excede el tamaño máximo permitido (50 MB).")
+            with zf.open(chosen) as fp:
+                extracted = fp.read(max_bytes + 1)
+            if len(extracted) > max_bytes:
+                raise ValueError("El archivo dentro del .zip excede el tamaño máximo permitido (50 MB).")
+            return extracted, Path(chosen.filename).name
+
+    return raw_bytes, filename
+
+
+def _import_raw_payload(raw_bytes: bytes, filename: str) -> Dict[str, Any]:
+    """Importa bytes de cualquier archivo de BD (SQLite, .chemysql, volcado SQL o comprimido .gz/.zip)."""
+    raw_bytes, effective_name = _unwrap_compressed_payload(raw_bytes, filename)
+    ext = Path(effective_name).suffix.lower()
+    raw_head = raw_bytes[:16]
+
+    # 1. SQLite binario por cabecera mágica
+    if raw_head.startswith(b"SQLite format 3\x00"):
+        clean_stem = to_snake_case(Path(effective_name).stem) or "base_importada"
+        dest_dir = engine._project_dir(clean_stem, ensure=True)
+        dest_file = dest_dir / f"{clean_stem}.db"
+        if dest_file.exists():
+            engine._create_pre_migration_backup(clean_stem, dest_file, 1)
+        dest_file.write_bytes(raw_bytes)
+        meta_file = engine._meta_path(clean_stem)
+        if meta_file.exists():
+            meta_file.unlink()
+        contract = engine.load_or_introspect_schema(clean_stem)
+        first_table = contract.tables[0].name if contract.tables else ""
+        table_list = ", ".join(t.name for t in contract.tables)
+        starter_sql = (
+            f"-- Base de datos SQLite importada: {effective_name}\n"
+            f"-- Tablas disponibles: {table_list}\n\n"
+            + (f"SELECT * FROM {first_table} LIMIT 20;\n" if first_table else "")
+        )
+        engine.save_project_bundle(contract, active_sql_script=starter_sql)
+        return {
+            "imported": True,
+            "db_name": clean_stem,
+            "detected_dialect": "sqlite",
+            "table_count": len(contract.tables),
+            "starter_sql": starter_sql,
+            "source_kind": "sqlite",
+            "workspaces_dir": str(engine.workspaces_dir),
+            "databases": engine.list_databases(),
+            "schema_contract": contract.model_dump(),
+            "ddl_previews": _build_ddl_previews(contract),
+            "history": engine.get_version_history(clean_stem),
+        }
+
+    # 2. Proyecto portable ChemySQL (.chemysql / .json)
+    if ext in {".chemysql", ".json"}:
+        raw_json = _decode_text_bytes(raw_bytes)
+        res = engine.import_project_bundle(raw_json)
+        res["workspaces_dir"] = str(engine.workspaces_dir)
+        res["source_kind"] = "chemysql"
+        return res
+
+    # 3. Volcado SQL de cualquier motor (incluyendo texto sin extensión estándar)
+    if ext in SQL_DUMP_EXTENSIONS or b"\x00" not in raw_head:
+        raw_text = _decode_text_bytes(raw_bytes)
+        stripped = raw_text.lstrip()
+        if stripped.startswith("{"):
+            try:
+                parsed_json = json.loads(stripped)
+                if isinstance(parsed_json, dict) and ("schema_contract" in parsed_json or "tables" in parsed_json):
+                    res = engine.import_project_bundle(raw_text)
+                    res["workspaces_dir"] = str(engine.workspaces_dir)
+                    res["source_kind"] = "chemysql"
+                    return res
+            except Exception:
+                pass
+        res = engine.import_sql_dump(raw_text, filename=effective_name)
+        res["workspaces_dir"] = str(engine.workspaces_dir)
+        res["source_kind"] = "sql"
+        return res
+
+    raise ValueError(
+        f"El archivo '{effective_name}' es binario y no corresponde a una base de datos SQLite válida."
+    )
+
+
+def _import_any_local_file(src_file: Path) -> Dict[str, Any]:
+    """
+    Despacha la importación universal de cualquier archivo de base de datos o volcado SQL
+    (.sql, .mysql, .pgsql, .tsql, .ora, .ddl, .dump, .sql.gz, .zip, .db, .sqlite, .chemysql, etc.).
+    """
+    if not src_file.exists():
+        raise FileNotFoundError(f"El archivo '{src_file}' no existe.")
+    return _import_raw_payload(src_file.read_bytes(), src_file.name)
+
+
+@router.get("/startup-file")
+def consume_startup_file() -> Dict[str, Any]:
+    """Si ChemySQL fue abierto desde Windows con un archivo (.sql / .db / .chemysql), lo importa una sola vez al arrancar."""
+    global STARTUP_FILE_PATH
+    if not STARTUP_FILE_PATH:
+        return {"has_file": False}
+    target = Path(STARTUP_FILE_PATH)
+    STARTUP_FILE_PATH = None
+    try:
+        res = _import_any_local_file(target)
+        res["has_file"] = True
+        res["filename"] = target.name
+        return res
+    except Exception as exc:
+        return {"has_file": True, "imported": False, "filename": target.name, "error": str(exc)}
+
+
+@router.post("/workspace/import-sql")
+def import_sql_dump_endpoint(payload: ImportSQLRequest) -> Dict[str, Any]:
+    """Importa un volcado .sql / .mysql (MariaDB, XAMPP/phpMyAdmin, MySQL, PostgreSQL, SQL Server o SQLite)."""
+    try:
+        res = engine.import_sql_dump(
+            sql_content=payload.sql_content,
+            filename=payload.filename,
+            db_name=payload.db_name,
+        )
+        res["workspaces_dir"] = str(engine.workspaces_dir)
+        res["source_kind"] = "sql"
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Error al importar archivo SQL: {exc}") from exc
+
+
+@router.post("/workspace/import-binary-db")
+def import_binary_sqlite_db(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Importa un archivo binario (.db/.sqlite/.sqlite3) o comprimido (.sql.gz/.zip) recibido en base64."""
+    import base64
+
+    filename = str(payload.get("filename") or "base_importada.db")
+    b64 = str(payload.get("content_base64") or "")
+    if not b64:
+        raise HTTPException(status_code=400, detail="Contenido binario vacío.")
+    if len(b64) > 36 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="El archivo binario excede el límite máximo permitido (25 MB).")
+    try:
+        raw_bytes = base64.b64decode(b64.encode("ascii"))
+        return _import_raw_payload(raw_bytes, filename)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Error al importar archivo: {exc}") from exc
+
+
 @router.post("/workspace/import-db")
 def import_existing_sqlite_db() -> Dict[str, Any]:
-    """Abre un archivo .db / .sqlite existente desde el PC y lo carga e introspecciona en la carpeta activa."""
+    """Abre cualquier base de datos o volcado (.sql, .mysql, .db, .sqlite, .sqlite3, .chemysql) desde el PC."""
     if NATIVE_WINDOW is None:
-        raise HTTPException(status_code=400, detail="Selector de archivos nativo disponible únicamente en la app de escritorio.")
+        return {"imported": False, "requires_web_upload": True, "databases": engine.list_databases()}
 
     try:
         import webview
@@ -184,32 +400,21 @@ def import_existing_sqlite_db() -> Dict[str, Any]:
             open_mode,
             directory=str(engine.workspaces_dir),
             allow_multiple=False,
-            file_types=("Bases de datos SQLite (*.db;*.sqlite;*.sqlite3)", "Todos los archivos (*.*)"),
+            file_types=(
+                "Cualquier BD o Volcado SQL (*.sql;*.mysql;*.mariadb;*.pgsql;*.psql;*.tsql;*.mssql;*.ora;*.plsql;*.ddl;*.dump;*.gz;*.zip;*.db;*.sqlite;*.sqlite3;*.db3;*.s3db;*.chemysql)",
+                "Volcados SQL y Comprimidos (*.sql;*.mysql;*.mariadb;*.pgsql;*.psql;*.tsql;*.mssql;*.ora;*.plsql;*.ddl;*.dump;*.gz;*.zip)",
+                "Bases de datos SQLite (*.db;*.sqlite;*.sqlite3;*.db3;*.s3db;*.sl3)",
+                "Proyectos ChemySQL (*.chemysql;*.json)",
+                "Todos los archivos (*.*)",
+            ),
         )
         if not result or len(result) == 0:
             return {"imported": False, "databases": engine.list_databases()}
 
         src_file = Path(str(result[0]))
-        if not src_file.exists():
-            raise FileNotFoundError(f"El archivo '{src_file}' no existe.")
-
-        clean_stem = to_snake_case(src_file.stem) or "base_importada"
-        dest_dir = engine._project_dir(clean_stem, ensure=True)
-        dest_file = dest_dir / f"{clean_stem}.db"
-        if src_file.resolve() != dest_file.resolve():
-            shutil.copy2(src_file, dest_file)
-
-        contract = engine.load_or_introspect_schema(clean_stem)
-        engine.save_project_bundle(contract)
-        return {
-            "imported": True,
-            "db_name": clean_stem,
-            "workspaces_dir": str(engine.workspaces_dir),
-            "databases": engine.list_databases(),
-            "schema_contract": contract.model_dump(),
-        }
+        return _import_any_local_file(src_file)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Error al abrir archivo .db: {exc}") from exc
+        raise HTTPException(status_code=400, detail=f"Error al importar base de datos: {exc}") from exc
 
 
 @router.post("/files/open-sql")

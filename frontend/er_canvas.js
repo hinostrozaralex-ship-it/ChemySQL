@@ -119,6 +119,7 @@ class ERCanvasController {
                 dangerousRelations.add(al.affected_relation_id);
             }
         });
+        this._lastDangerousRelations = dangerousRelations;
 
         this.nodesLayer.innerHTML = "";
 
@@ -198,7 +199,7 @@ class ERCanvasController {
             headerEl.addEventListener("mousedown", (e) => {
                 if (e.button !== 0 || e.target.tagName === "INPUT") return;
                 e.stopPropagation();
-                this.selectElement({ type: "table", table: tbl.name, data: tbl });
+                this._selectWithoutRerender({ type: "table", table: tbl.name, data: tbl }, nodeEl);
                 this.dragState = {
                     table: tbl,
                     nodeEl: nodeEl,
@@ -247,11 +248,24 @@ class ERCanvasController {
                         this._startInlineEdit(nameSpan, col.name, (newVal) => {
                             const clean = newVal.trim().replace(/\s+/g, "_");
                             if (!clean || clean === col.name) return;
+                            if ((tbl.columns || []).some((c) => c !== col && c.name.toLowerCase() === clean.toLowerCase())) {
+                                return;
+                            }
                             const oldCol = col.name;
                             col.name = clean;
                             if (Array.isArray(tbl.primary_key)) {
                                 tbl.primary_key = tbl.primary_key.map((p) => (p === oldCol ? clean : p));
                             }
+                            if (Array.isArray(tbl.indexes)) {
+                                tbl.indexes = tbl.indexes.map((ix) => (ix === oldCol ? clean : ix));
+                            }
+                            (this.contract.tables || []).forEach((otherT) => {
+                                (otherT.columns || []).forEach((otherC) => {
+                                    if (otherC.is_fk && otherC.fk_target_table === tbl.name && otherC.fk_target_column === oldCol) {
+                                        otherC.fk_target_column = clean;
+                                    }
+                                });
+                            });
                             (this.contract.relations || []).forEach((r) => {
                                 if (r.source_table === tbl.name && r.source_column === oldCol) r.source_column = clean;
                                 if (r.target_table === tbl.name && r.target_column === oldCol) r.target_column = clean;
@@ -342,7 +356,7 @@ class ERCanvasController {
             vHeader.addEventListener("mousedown", (e) => {
                 if (e.button !== 0) return;
                 e.stopPropagation();
-                this.selectElement({ type: "view", view: vw.name, data: vw });
+                this._selectWithoutRerender({ type: "view", view: vw.name, data: vw }, vNode);
                 this.dragState = {
                     table: vw,
                     nodeEl: vNode,
@@ -504,6 +518,17 @@ class ERCanvasController {
         });
     }
 
+    _selectWithoutRerender(selection, activeNodeEl) {
+        this.selectedElement = selection;
+        if (this.nodesLayer) {
+            this.nodesLayer.querySelectorAll(".selected").forEach((el) => {
+                if (el !== activeNodeEl) el.classList.remove("selected");
+            });
+        }
+        if (activeNodeEl) activeNodeEl.classList.add("selected");
+        this.onSelectElement(selection);
+    }
+
     selectElement(selection) {
         this.selectedElement = selection;
         this.render(this.contract);
@@ -526,7 +551,7 @@ class ERCanvasController {
         this.dragState.nodeEl.style.left = `${newX}px`;
         this.dragState.nodeEl.style.top = `${newY}px`;
 
-        this._renderEdges();
+        this._renderEdges(this._lastDangerousRelations);
     }
 
     _onMouseUp() {

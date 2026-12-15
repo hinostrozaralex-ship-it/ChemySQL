@@ -791,7 +791,8 @@ export function renderProfessionalInspector(container, state, callbacks) {
         });
         document.getElementById("btn-insp-copy-tbl-ddl")?.addEventListener("click", () => {
             const fullDdl = (state.ddlPreviews && state.ddlPreviews[state.activeDialect]) || "";
-            const regex = new RegExp(`CREATE\\s+TABLE[^;]*\\b${tbl.name}\\b[\\s\\S]*?;`, "i");
+            const escTblName = String(tbl.name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const regex = new RegExp(`CREATE\\s+TABLE[^;]*\\b${escTblName}\\b[\\s\\S]*?;`, "i");
             const match = fullDdl.match(regex);
             const snippet = match ? match[0] : fullDdl;
             navigator.clipboard.writeText(snippet).then(() => {
@@ -1023,6 +1024,20 @@ export function renderProfessionalInspector(container, state, callbacks) {
             tbl.columns = (tbl.columns || []).filter((c) => c.name !== col.name);
             tbl.primary_key = (tbl.columns || []).filter((c) => c.is_pk).map((c) => c.name);
             tbl.indexes = (tbl.indexes || []).filter((ix) => ix !== col.name);
+            contract.relations = (contract.relations || []).filter(
+                (r) =>
+                    !(r.source_table === tbl.name && r.source_column === col.name) &&
+                    !(r.target_table === tbl.name && r.target_column === col.name)
+            );
+            (contract.tables || []).forEach((otherT) => {
+                (otherT.columns || []).forEach((otherC) => {
+                    if (otherC.is_fk && otherC.fk_target_table === tbl.name && otherC.fk_target_column === col.name) {
+                        otherC.is_fk = false;
+                        otherC.fk_target_table = null;
+                        otherC.fk_target_column = null;
+                    }
+                });
+            });
             callbacks.onSelectElement({ type: "table", table: tbl.name, data: tbl });
             callbacks.onSchemaMutated(contract, true);
         });

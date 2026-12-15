@@ -11,12 +11,14 @@ import csv
 from datetime import date, datetime, timedelta
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
 import time
-from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple
+import zlib
 
 from backend.core.auditor import ProactiveAuditor
 from backend.core.nlp_parser import SpanishNLPParser, infer_column_type, to_singular, to_snake_case
@@ -34,6 +36,31 @@ from backend.core.sql_transpiler import (
     split_sql_statements,
 )
 from backend.core.tutor_engine import TutorEngine
+
+
+def _write_text_atomic(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """Escribe texto de forma atómica usando un archivo temporal + os.replace para evitar corrupción en Windows."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(content, encoding=encoding)
+    os.replace(tmp_path, path)
+
+
+def _configure_safe_sqlite_conn(conn: sqlite3.Connection, max_seconds: float = 6.0) -> None:
+    """Bloquea ATTACH/DETACH (aislamiento de disco) y añade límite de tiempo para evitar DoS en consultas SQL."""
+    blocked_actions = {
+        getattr(sqlite3, "SQLITE_ATTACH", 24),
+        getattr(sqlite3, "SQLITE_DETACH", 25),
+    }
+
+    def _authorizer(action_code: int, arg1: Any, arg2: Any, db_name: Any, trigger_name: Any) -> int:
+        if action_code in blocked_actions:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(_authorizer)
+    deadline = time.monotonic() + max_seconds
+    conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
 
 
 class SQLExecutionDetailError(Exception):
@@ -129,6 +156,7 @@ class DatabaseEngine:
                 pass
         self.workspaces_dir = resolved_dir
         self.workspaces_dir.mkdir(parents=True, exist_ok=True)
+        self._db_list_cache: Dict[str, Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
         self.nlp = SpanishNLPParser()
         self.auditor = ProactiveAuditor()
         self.transpiler = SQLTranspiler()
@@ -139,6 +167,7 @@ class DatabaseEngine:
         target = new_dir.expanduser().resolve()
         target.mkdir(parents=True, exist_ok=True)
         self.workspaces_dir = target
+        self._db_list_cache.clear()
         if self.config_path:
             self.config_path.write_text(
                 json.dumps({"workspaces_dir": str(target)}, ensure_ascii=False, indent=2),
@@ -230,9 +259,27 @@ class DatabaseEngine:
             self.deploy_schema(contract_b, populate_mock_data=True, mock_rows_per_table=10)
 
     def list_databases(self) -> List[Dict[str, Any]]:
-        """Lista todas las bases de datos .db disponibles en workspaces/ (subcarpetas y legacy) con sus estadísticas."""
+        """Lista todas las bases de datos .db disponibles en workspaces/ (subcarpetas y legacy) con caché por mtime."""
         items: List[Dict[str, Any]] = []
+        active_keys: Set[str] = set()
         for db_name, db_file in self._discover_db_files():
+            cache_key = str(db_file)
+            active_keys.add(cache_key)
+            try:
+                db_st = db_file.stat()
+            except OSError:
+                continue
+            meta_file = self._meta_path(db_name)
+            meta_mtime = meta_file.stat().st_mtime_ns if meta_file.exists() else 0
+            proj_dir = self._project_dir(db_name, ensure=False)
+            has_bundle = (proj_dir / f"{db_name}.chemysql").exists()
+            sig = (db_st.st_mtime_ns, db_st.st_size, meta_mtime, has_bundle)
+
+            cached = self._db_list_cache.get(cache_key)
+            if cached and cached[0] == sig:
+                items.append(dict(cached[1]))
+                continue
+
             contract = self.load_or_introspect_schema(db_name)
             total_rows = 0
             try:
@@ -248,23 +295,26 @@ class DatabaseEngine:
             except sqlite3.Error:
                 pass
 
-            proj_dir = self._project_dir(db_name, ensure=False)
-            items.append(
-                {
-                    "db_name": db_name,
-                    "title": contract.title,
-                    "description": contract.description,
-                    "table_count": len(contract.tables),
-                    "relation_count": len(contract.relations),
-                    "alert_count": len(contract.audit_alerts),
-                    "total_rows": total_rows,
-                    "version": contract.version,
-                    "updated_at": contract.updated_at,
-                    "size_kb": round(db_file.stat().st_size / 1024, 1),
-                    "project_dir": str(db_file.parent),
-                    "has_bundle": (proj_dir / f"{db_name}.chemysql").exists(),
-                }
-            )
+            entry = {
+                "db_name": db_name,
+                "title": contract.title,
+                "description": contract.description,
+                "table_count": len(contract.tables),
+                "relation_count": len(contract.relations),
+                "alert_count": len(contract.audit_alerts),
+                "total_rows": total_rows,
+                "version": contract.version,
+                "updated_at": contract.updated_at,
+                "size_kb": round(db_st.st_size / 1024, 1),
+                "project_dir": str(db_file.parent),
+                "has_bundle": has_bundle,
+            }
+            self._db_list_cache[cache_key] = (sig, entry)
+            items.append(dict(entry))
+
+        for stale_k in list(self._db_list_cache.keys()):
+            if stale_k not in active_keys:
+                self._db_list_cache.pop(stale_k, None)
         return items
 
     def load_or_introspect_schema(self, db_name: str) -> MasterSchemaContract:
@@ -487,7 +537,7 @@ class DatabaseEngine:
                 )
             except Exception:
                 old_contract = None
-        elif db_file.exists():
+        if old_contract is None and db_file.exists():
             try:
                 old_contract = self._introspect_sqlite_file(clean_db, db_file)
             except Exception:
@@ -557,6 +607,14 @@ class DatabaseEngine:
                 # Asegurar que todas las tablas e índices del contrato estén creados
                 for stmt in ddl_bundle["statements"]:
                     cur.execute(stmt)
+                if old_contract and migration_diff["alter_statements"]:
+                    fk_violations = cur.execute("PRAGMA foreign_key_check;").fetchall()
+                    if fk_violations:
+                        first_v = dict(fk_violations[0])
+                        raise RuntimeError(
+                            f"Violación de integridad referencial tras migración en tabla "
+                            f"'{first_v.get('table', '?')}' (referencia a '{first_v.get('parent', '?')}')."
+                        )
                 conn.commit()
             except Exception as exc:
                 conn.rollback()
@@ -568,9 +626,9 @@ class DatabaseEngine:
         contract.updated_at = datetime.now().isoformat(timespec="seconds")
 
         # Guardar Contrato Maestro JSON actualizado
-        meta_file.write_text(
+        _write_text_atomic(
+            meta_file,
             json.dumps(contract.model_dump(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
 
         # Registrar instantánea en el historial de versiones
@@ -604,7 +662,13 @@ class DatabaseEngine:
             backups_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             bak_file = backups_dir / f"{clean_db}_v{old_version}_{stamp}.db.bak"
-            shutil.copy2(db_file, bak_file)
+            src_conn = sqlite3.connect(db_file)
+            dst_conn = sqlite3.connect(bak_file)
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
             existing_baks = sorted(
                 backups_dir.glob(f"{clean_db}_v*.db.bak"),
                 key=lambda p: p.stat().st_mtime,
@@ -889,6 +953,8 @@ class DatabaseEngine:
 
         restored_db = False
         if isinstance(sqlite_b64, str) and sqlite_b64.strip():
+            if len(sqlite_b64) > 36 * 1024 * 1024:
+                raise ValueError("El bloque binario embebido excede el límite máximo permitido (25 MB).")
             db_bytes = base64.b64decode(sqlite_b64.encode("ascii"))
             if not db_bytes.startswith(b"SQLite format 3\x00"):
                 raise ValueError("El bloque binario embebido no es una base de datos SQLite válida.")
@@ -900,12 +966,12 @@ class DatabaseEngine:
         contract.is_deployed = db_file.exists()
         self.auditor.audit_schema(contract)
 
-        meta_file.write_text(
+        _write_text_atomic(
+            meta_file,
             json.dumps(contract.model_dump(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
         if history:
-            hist_file.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+            _write_text_atomic(hist_file, json.dumps(history, ensure_ascii=False, indent=2))
 
         self.save_project_bundle(contract, active_sql_script=active_sql_script)
 
@@ -914,6 +980,932 @@ class DatabaseEngine:
             "db_name": clean_db,
             "restored_sqlite_db": restored_db,
             "active_sql_script": active_sql_script,
+            "schema_contract": contract.model_dump(),
+            "ddl_previews": self.transpiler.build_all_ddl_previews(contract),
+            "history": self.get_version_history(clean_db),
+            "databases": self.list_databases(),
+        }
+
+    # =========================================================================
+    # IMPORTADOR UNIVERSAL DE DUMPS .SQL (MariaDB / XAMPP / phpMyAdmin / MySQL / PG / MSSQL / SQLite)
+    # =========================================================================
+
+    @staticmethod
+    def _extract_pg_copy_inserts(raw_sql: str) -> Tuple[str, List[str]]:
+        """
+        Convierte bloques `COPY [esquema.]tabla (col1, col2) FROM stdin; ... \\.`
+        típicos de pg_dump (PostgreSQL) en sentencias INSERT INTO estándar para SQLite.
+        """
+        copy_inserts: List[str] = []
+        lines = raw_sql.splitlines()
+        out_lines: List[str] = []
+        i = 0
+        n = len(lines)
+        copy_pat = re.compile(
+            r"^\s*COPY\s+((?:[\"\w]+\.)?[\"\w]+)\s*\(([^)]+)\)\s+FROM\s+stdin\s*;\s*$",
+            flags=re.IGNORECASE,
+        )
+        while i < n:
+            m = copy_pat.match(lines[i])
+            if not m:
+                out_lines.append(lines[i])
+                i += 1
+                continue
+            tbl_raw = m.group(1).strip()
+            if "." in tbl_raw:
+                tbl_raw = tbl_raw.split(".")[-1]
+            tbl_clean = tbl_raw.strip('"`[] ')
+            cols_raw = [c.strip().strip('"`[] ') for c in m.group(2).split(",") if c.strip()]
+            cols_sql = ", ".join(quote_identifier(c, "sqlite") for c in cols_raw)
+            tbl_sql = quote_identifier(tbl_clean, "sqlite")
+            i += 1
+            while i < n:
+                row_line = lines[i]
+                i += 1
+                if row_line.strip() == r"\.":
+                    break
+                if not row_line and not cols_raw:
+                    continue
+                fields = row_line.split("\t")
+                if len(fields) != len(cols_raw):
+                    continue
+                vals_sql: List[str] = []
+                for f in fields:
+                    if f == r"\N":
+                        vals_sql.append("NULL")
+                    else:
+                        unesc = (
+                            f.replace(r"\t", "\t")
+                            .replace(r"\n", "\n")
+                            .replace(r"\r", "\r")
+                            .replace(r"\\", "\\")
+                        )
+                        vals_sql.append("'" + unesc.replace("'", "''") + "'")
+                copy_inserts.append(f"INSERT INTO {tbl_sql} ({cols_sql}) VALUES ({', '.join(vals_sql)})")
+        return "\n".join(out_lines), copy_inserts
+
+    @staticmethod
+    def _detect_dump_dialect(raw_sql: str, filename: str = "") -> str:
+        ext = Path(filename).suffix.lower() if filename else ""
+        if ext in (".mysql", ".mariadb"):
+            return "mysql"
+        if ext in (".pgsql", ".psql", ".postgres"):
+            return "postgresql"
+        if ext in (".tsql", ".mssql", ".sqlserver"):
+            return "sqlserver"
+        if ext in (".ora", ".oracle", ".plsql"):
+            return "oracle"
+        upper = raw_sql[:8000].upper()
+        if "PHPMYADMIN" in upper or "ENGINE=INNODB" in upper or "AUTO_INCREMENT" in upper or "/*!40101" in upper:
+            return "mysql"
+        if "POSTGRESQL" in upper or "PG_CATALOG" in upper or "FROM STDIN;" in upper or "SERIAL PRIMARY KEY" in upper or "::CHARACTER VARYING" in upper:
+            return "postgresql"
+        if "IDENTITY(1,1)" in upper or "NVARCHAR(" in upper or "SET ANSI_NULLS" in upper or "DBO." in upper or "[DBO]." in upper:
+            return "sqlserver"
+        if "VARCHAR2(" in upper or "NUMBER(" in upper or "TABLESPACE " in upper or "SYSDATE" in upper:
+            return "oracle"
+        return "sqlite"
+
+    @staticmethod
+    def _preprocess_sql_dump(raw_sql: str) -> str:
+        """
+        Normaliza un volcado SQL externo antes de dividirlo en sentencias:
+        - Quita BOM UTF-8 y bloques condicionales MySQL/MariaDB /*!40101 ... */
+        - Elimina separadores de lote GO (SQL Server) y '/' (Oracle) y líneas PROMPT
+        - Elimina comentarios de línea '#' (MySQL) fuera de cadenas
+        - Convierte escapes de cadena MySQL (\\', \\\\, \\", \\n, \\r, \\t) a estándar SQL ('')
+        - Reemplaza backticks (`) y corchetes ([...]) por comillas dobles (") fuera de cadenas
+        - Convierte literales Unicode N'...' de SQL Server a '...'
+        """
+        sql = raw_sql.lstrip("\ufeff")
+        # Eliminar comentarios condicionales de MySQL/MariaDB: /*!40101 SET ... */;
+        sql = re.sub(r"/\*!\d+[\s\S]*?\*/\s*;?", "", sql)
+        # Eliminar separadores de lote GO de SQL Server y '/' de Oracle en línea propia
+        sql = re.sub(r"(?im)^\s*GO\s*$", ";", sql)
+        sql = re.sub(r"(?m)^\s*/\s*$", ";", sql)
+        # Eliminar líneas PROMPT / REM de Oracle SQL*Plus
+        sql = re.sub(r"(?im)^\s*(?:PROMPT|REM|WHENEVER|SPOOL)\b.*$", "", sql)
+
+        out: List[str] = []
+        in_single = False
+        in_double = False
+        in_bracket = False
+        i = 0
+        n = len(sql)
+        while i < n:
+            ch = sql[i]
+            nxt = sql[i + 1] if i + 1 < n else ""
+
+            if not in_single and not in_double and not in_bracket:
+                # Comentario -- ...
+                if ch == "-" and nxt == "-":
+                    while i < n and sql[i] != "\n":
+                        i += 1
+                    continue
+                # Comentario # ... (MySQL / MariaDB)
+                if ch == "#":
+                    while i < n and sql[i] != "\n":
+                        i += 1
+                    continue
+                # Comentario de bloque /* ... */
+                if ch == "/" and nxt == "*":
+                    i += 2
+                    while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                        i += 1
+                    i += 2
+                    out.append(" ")
+                    continue
+                # Literal Unicode SQL Server: N'texto' -> 'texto'
+                if ch in ("N", "n") and nxt == "'" and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
+                    i += 1
+                    continue
+                if ch == "`":
+                    out.append('"')
+                    i += 1
+                    continue
+                if ch == "[":
+                    in_bracket = True
+                    out.append('"')
+                    i += 1
+                    continue
+                if ch == "'":
+                    in_single = True
+                    out.append(ch)
+                    i += 1
+                    continue
+                if ch == '"':
+                    in_double = True
+                    out.append(ch)
+                    i += 1
+                    continue
+                out.append(ch)
+                i += 1
+            elif in_bracket:
+                if ch == "]":
+                    if nxt == "]":
+                        out.append('""')
+                        i += 2
+                        continue
+                    in_bracket = False
+                    out.append('"')
+                    i += 1
+                    continue
+                out.append(ch)
+                i += 1
+            elif in_single:
+                if ch == "\\" and i + 1 < n:
+                    esc = nxt
+                    if esc == "'":
+                        out.append("''")
+                    elif esc == "\\":
+                        out.append("\\")
+                    elif esc == '"':
+                        out.append('"')
+                    elif esc == "n":
+                        out.append("\n")
+                    elif esc == "r":
+                        out.append("\r")
+                    elif esc == "t":
+                        out.append("\t")
+                    elif esc == "0":
+                        out.append("")
+                    else:
+                        out.append(esc)
+                    i += 2
+                    continue
+                if ch == "'":
+                    if nxt == "'":
+                        out.append("''")
+                        i += 2
+                        continue
+                    in_single = False
+                    out.append(ch)
+                    i += 1
+                    continue
+                out.append(ch)
+                i += 1
+            else:
+                # in_double
+                if ch == '"':
+                    if nxt == '"':
+                        out.append('""')
+                        i += 2
+                        continue
+                    in_double = False
+                    out.append(ch)
+                    i += 1
+                    continue
+                out.append(ch)
+                i += 1
+
+        return "".join(out)
+
+    @staticmethod
+    def _split_top_level_commas(text: str) -> List[str]:
+        """Divide un bloque SQL por comas de nivel superior respetando paréntesis y comillas."""
+        parts: List[str] = []
+        buf: List[str] = []
+        depth = 0
+        in_single = False
+        in_double = False
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if ch == "'" and not in_double:
+                if in_single and nxt == "'":
+                    buf.append("''")
+                    i += 2
+                    continue
+                in_single = not in_single
+                buf.append(ch)
+            elif ch == '"' and not in_single:
+                if in_double and nxt == '"':
+                    buf.append('""')
+                    i += 2
+                    continue
+                in_double = not in_double
+                buf.append(ch)
+            elif not in_single and not in_double:
+                if ch == "(":
+                    depth += 1
+                    buf.append(ch)
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                    buf.append(ch)
+                elif ch == "," and depth == 0:
+                    item = "".join(buf).strip()
+                    if item:
+                        parts.append(item)
+                    buf = []
+                else:
+                    buf.append(ch)
+            else:
+                buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    @staticmethod
+    def _clean_ident(raw: str) -> str:
+        s = raw.strip()
+        if "." in s:
+            s = s.split(".")[-1].strip()
+        return s.strip('"`[] ')
+
+    @classmethod
+    def _extract_col_list(cls, cols_raw: str) -> List[str]:
+        cols: List[str] = []
+        for piece in cls._split_top_level_commas(cols_raw):
+            # Quitar tamaño de prefijo MySQL ej. nombre(50) y ASC/DESC
+            cleaned = re.sub(r"\(\s*\d+\s*\)", "", piece).strip()
+            cleaned = re.sub(r"\s+(?:ASC|DESC)\b", "", cleaned, flags=re.IGNORECASE).strip()
+            ident = cls._clean_ident(cleaned)
+            if ident:
+                cols.append(ident)
+        return cols
+
+    @classmethod
+    def _normalize_create_table_for_sqlite(
+        cls,
+        stmt: str,
+        alter_info: Dict[str, Any],
+    ) -> Tuple[str, List[str]]:
+        """
+        Convierte un CREATE TABLE de MariaDB/MySQL/PostgreSQL/SQL Server a SQLite válido,
+        fusionando las PK/UK/FK/AUTO_INCREMENT recolectadas desde los ALTER TABLE de phpMyAdmin.
+        Retorna (create_table_sql, extra_create_index_stmts).
+        """
+        m_head = re.match(
+            r"^\s*CREATE\s+(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:[\"\[\w]+\.)?[\"\[\w]+)\s*\(",
+            stmt,
+            flags=re.IGNORECASE,
+        )
+        if not m_head:
+            return stmt, []
+
+        table_name = cls._clean_ident(m_head.group(1))
+        open_idx = m_head.end() - 1
+
+        # Encontrar el paréntesis de cierre balanceado del cuerpo CREATE TABLE (...)
+        depth = 0
+        in_single = False
+        in_double = False
+        close_idx = -1
+        i = open_idx
+        n = len(stmt)
+        while i < n:
+            ch = stmt[i]
+            nxt = stmt[i + 1] if i + 1 < n else ""
+            if ch == "'" and not in_double:
+                if in_single and nxt == "'":
+                    i += 2
+                    continue
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                if in_double and nxt == '"':
+                    i += 2
+                    continue
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = i
+                        break
+            i += 1
+
+        if close_idx == -1:
+            return stmt, []
+
+        body = stmt[open_idx + 1 : close_idx]
+        items = cls._split_top_level_commas(body)
+
+        alter_pks: List[str] = list(alter_info.get("primary_keys", []))
+        alter_uks: List[List[str]] = list(alter_info.get("unique_keys", []))
+        alter_fks: List[str] = list(alter_info.get("foreign_keys", []))
+        alter_auto_cols: set[str] = set(alter_info.get("auto_inc_cols", set()))
+        alter_indexes: List[Tuple[str, List[str]]] = list(alter_info.get("indexes", []))
+
+        # Pre-escanear PRIMARY KEY de una sola columna a nivel de tabla para promoverla a INTEGER PRIMARY KEY AUTOINCREMENT si es IDENTITY/AUTO_INCREMENT
+        table_level_single_pk: Optional[str] = None
+        for raw_item in items:
+            m_pk_pre = re.match(
+                r"^(?:CONSTRAINT\s+(?:\"[^\"]+\"|\w+)\s+)?PRIMARY\s+KEY\s*(?:(?:NON)?CLUSTERED\s+)?(?:USING\s+\w+\s+)?\(([^)]+)\)",
+                raw_item.strip(),
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if m_pk_pre:
+                pk_c_list = cls._extract_col_list(m_pk_pre.group(1))
+                if len(pk_c_list) == 1:
+                    table_level_single_pk = pk_c_list[0].lower()
+                break
+
+        sqlite_items: List[str] = []
+        extra_indexes: List[str] = []
+        has_pk = False
+        consumed_alter_pk = False
+        promoted_table_pk = False
+        idx_counter = 1
+
+        for raw_item in items:
+            item = raw_item.strip()
+            if not item:
+                continue
+
+            # 1. Índices inline de MySQL: KEY / INDEX / FULLTEXT KEY / SPATIAL KEY
+            m_key = re.match(
+                r"^(?:(?:FULLTEXT|SPATIAL)\s+)?(?:KEY|INDEX)\s+(?:(?:\"[^\"]+\"|\w+)\s+)?(?:USING\s+\w+\s+)?\((.+)\)\s*(?:USING\s+\w+)?\s*$",
+                item,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if m_key:
+                cols = cls._extract_col_list(m_key.group(1))
+                if cols:
+                    idx_name = f"idx_{to_snake_case(table_name)}_{idx_counter}"
+                    idx_counter += 1
+                    cols_sql = ", ".join(quote_identifier(c, "sqlite") for c in cols)
+                    extra_indexes.append(
+                        f"CREATE INDEX IF NOT EXISTS {quote_identifier(idx_name, 'sqlite')} ON {quote_identifier(table_name, 'sqlite')} ({cols_sql})"
+                    )
+                continue
+
+            # 2. UNIQUE KEY / UNIQUE INDEX inline
+            m_uk = re.match(
+                r"^(?:CONSTRAINT\s+(?:\"[^\"]+\"|\w+)\s+)?UNIQUE\s+(?:KEY|INDEX)?\s*(?:(?:\"[^\"]+\"|\w+)\s+)?(?:USING\s+\w+\s+)?\((.+)\)\s*(?:USING\s+\w+)?\s*$",
+                item,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if m_uk:
+                cols = cls._extract_col_list(m_uk.group(1))
+                if cols:
+                    cols_sql = ", ".join(quote_identifier(c, "sqlite") for c in cols)
+                    sqlite_items.append(f"UNIQUE ({cols_sql})")
+                continue
+
+            # 3. PRIMARY KEY a nivel de tabla (soporta CLUSTERED/NONCLUSTERED de SQL Server y ENABLE/USING INDEX de Oracle)
+            m_pk = re.match(
+                r"^(?:CONSTRAINT\s+(?:\"[^\"]+\"|\w+)\s+)?PRIMARY\s+KEY\s*(?:(?:NON)?CLUSTERED\s+)?(?:USING\s+\w+\s+)?\(([^)]+)\)",
+                item,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if m_pk:
+                cols = cls._extract_col_list(m_pk.group(1))
+                if cols:
+                    if promoted_table_pk and len(cols) == 1 and cols[0].lower() == table_level_single_pk:
+                        continue
+                    has_pk = True
+                    cols_sql = ", ".join(quote_identifier(c, "sqlite") for c in cols)
+                    sqlite_items.append(f"PRIMARY KEY ({cols_sql})")
+                continue
+
+            # 4. FOREIGN KEY / CHECK a nivel de tabla
+            if re.match(r"^(?:CONSTRAINT\s+|FOREIGN\s+KEY\b|CHECK\s*\()", item, flags=re.IGNORECASE):
+                cleaned_c = re.sub(r"\bMATCH\s+(?:FULL|PARTIAL|SIMPLE)\b", "", item, flags=re.IGNORECASE)
+                cleaned_c = re.sub(r"\bNOT\s+FOR\s+REPLICATION\b", "", cleaned_c, flags=re.IGNORECASE)
+                cleaned_c = re.sub(r"\bUSING\s+(?:BTREE|HASH|INDEX(?:\s+TABLESPACE\s+\S+)?)\b", "", cleaned_c, flags=re.IGNORECASE)
+                cleaned_c = re.sub(r"\b(?:ENABLE|DISABLE|VALIDATE|NOVALIDATE|DEFERRABLE|NOT\s+DEFERRABLE|INITIALLY\s+(?:DEFERRED|IMMEDIATE))\b", "", cleaned_c, flags=re.IGNORECASE)
+                # Quitar prefijo de esquema en REFERENCES "db"."tabla"
+                cleaned_c = re.sub(
+                    r"\bREFERENCES\s+(?:\"[^\"]+\"|\w+)\.((?:\"[^\"]+\"|\w+))",
+                    r"REFERENCES \1",
+                    cleaned_c,
+                    flags=re.IGNORECASE,
+                )
+                sqlite_items.append(re.sub(r"\s+", " ", cleaned_c).strip())
+                continue
+
+            # 5. Definición de columna
+            m_col = re.match(r'^("[^"]+"|\[[^\]]+\]|\w+)\s+(.+)$', item, flags=re.DOTALL)
+            if not m_col:
+                sqlite_items.append(item)
+                continue
+
+            col_name = cls._clean_ident(m_col.group(1))
+            col_rest = m_col.group(2).strip()
+            col_lower = col_name.lower()
+
+            is_auto = bool(
+                re.search(
+                    r"\bAUTO_INCREMENT\b|\bAUTOINCREMENT\b|\bIDENTITY\s*\(|\b(?:BIG|SMALL)?SERIAL\b|\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT(?:\s+ON\s+NULL)?)\s+AS\s+IDENTITY\b|\bDEFAULT\s+nextval\s*\(",
+                    col_rest,
+                    flags=re.IGNORECASE,
+                )
+                or col_lower in alter_auto_cols
+            )
+            has_inline_pk = bool(re.search(r"\bPRIMARY\s+KEY\b", col_rest, flags=re.IGNORECASE))
+
+            # ENUM('a','b') -> VARCHAR(40) CHECK ("col" IN ('a','b'))
+            m_enum = re.search(r"\bENUM\s*\(([^)]+)\)", col_rest, flags=re.IGNORECASE)
+            enum_check = ""
+            if m_enum:
+                enum_vals = m_enum.group(1).strip()
+                col_rest = col_rest[: m_enum.start()] + "VARCHAR(40)" + col_rest[m_enum.end() :]
+                enum_check = f" CHECK ({quote_identifier(col_name, 'sqlite')} IN ({enum_vals}))"
+
+            # SET(...) -> VARCHAR(120)
+            col_rest = re.sub(r"\bSET\s*\([^)]+\)", "VARCHAR(120)", col_rest, flags=re.IGNORECASE)
+
+            # Tipos PostgreSQL, Oracle, SQL Server y MySQL -> SQLite canónico
+            col_rest = re.sub(r"\bCHARACTER\s+VARYING\b", "VARCHAR", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:N?VARCHAR2)\s*\(\s*(\d+)(?:\s+(?:BYTE|CHAR))?\s*\)", r"VARCHAR(\1)", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:N?VARCHAR2)\b", "VARCHAR(255)", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:N?CLOB)\b", "TEXT", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bNUMBER\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", r"DECIMAL(\1,\2)", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bNUMBER\s*\(\s*\d+\s*\)", "INTEGER", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bNUMBER\b", "NUMERIC", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bBINARY_(?:FLOAT|DOUBLE)\b", "REAL", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bRAW\s*\([^)]+\)", "BLOB", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:SMALL)?MONEY\b", "DECIMAL(12,2)", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bUNIQUEIDENTIFIER\b", "VARCHAR(36)", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:BIG|SMALL)?SERIAL\b", "INTEGER", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:TINY|SMALL|MEDIUM|BIG)?INT(?:EGER)?\s*\(\s*\d+\s*\)", "INTEGER", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:TINY|SMALL|MEDIUM|BIG)INT\b", "INTEGER", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bDOUBLE(?:\s+PRECISION)?(?:\s*\(\s*\d+\s*,\s*\d+\s*\))?", "REAL", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bFLOAT(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?", "REAL", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:TINY|MEDIUM|LONG)TEXT\b", "TEXT", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:TINY|MEDIUM|LONG)BLOB\b", "BLOB", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:VAR)?BINARY\s*\([^)]+\)", "BLOB", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bBYTEA\b", "BLOB", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bTIMESTAMP(?:\s*\(\s*\d+\s*\))?\s+WITH(?:OUT)?\s+TIME\s+ZONE\b", "DATETIME", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bTIMESTAMPTZ\b", "DATETIME", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bDATETIME2?(?:\s*\(\s*\d+\s*\))?", "DATETIME", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bTIMESTAMP\s*\(\s*\d+\s*\)", "DATETIME", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bYEAR(?:\s*\(\s*\d+\s*\))?", "INTEGER", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bBIT\s*\(\s*\d+\s*\)", "INTEGER", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bJSONB?\b", "TEXT", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bUUID\b", "VARCHAR(36)", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bNVARCHAR\s*\(\s*MAX\s*\)", "TEXT", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bNVARCHAR\b", "VARCHAR", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bNCHAR\b", "CHAR", col_rest, flags=re.IGNORECASE)
+
+            # Quitar modificadores incompatibles con SQLite
+            col_rest = re.sub(r"\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT(?:\s+ON\s+NULL)?)\s+AS\s+IDENTITY(?:\s*\([^)]*\))?", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bDEFAULT\s+nextval\s*\([^)]*\)(?:\s*::\s*[a-zA-Z0-9_\s]+)?", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"::\s*(?:character\s+varying|double\s+precision|timestamp\s+with(?:out)?\s+time\s+zone|[a-zA-Z_][a-zA-Z0-9_]*)(?:\s*\([^)]*\))?", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bUNSIGNED\b", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bZEROFILL\b", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bCHARACTER\s+SET\s+[\w_]+", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bCHARSET\s+[\w_]+", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bCOLLATE\s+[\w_]+", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bCOMMENT\s+'(?:''|[^'])*'", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bON\s+UPDATE\s+CURRENT_TIMESTAMP(?:\s*\(\s*\d*\s*\))?", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bDEFAULT\s+b'([01])'", r"DEFAULT \1", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bDEFAULT\s+\(?\s*(?:GETDATE|SYSDATETIME|NOW)\s*\(\s*\)\s*\)?", "DEFAULT CURRENT_TIMESTAMP", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bDEFAULT\s+(?:SYSDATE|SYSTIMESTAMP)\b", "DEFAULT CURRENT_TIMESTAMP", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bDEFAULT\s+CURRENT_TIMESTAMP\s*\(\s*\d*\s*\)", "DEFAULT CURRENT_TIMESTAMP", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bDEFAULT\s+\(?\s*NEWID\s*\(\s*\)\s*\)?", "DEFAULT ''", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bIDENTITY\s*\(\s*\d+\s*,\s*\d+\s*\)", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bAUTO_INCREMENT\b", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\bAUTOINCREMENT\b", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:NON)?CLUSTERED\b", "", col_rest, flags=re.IGNORECASE)
+            col_rest = re.sub(r"\b(?:ENABLE|DISABLE|NOVALIDATE)\b", "", col_rest, flags=re.IGNORECASE)
+            # Quitar prefijo de esquema en REFERENCES inline (ej. REFERENCES public.autores(id) -> REFERENCES autores(id))
+            col_rest = re.sub(
+                r"\bREFERENCES\s+(?:\"[^\"]+\"|\w+)\.((?:\"[^\"]+\"|\w+))",
+                r"REFERENCES \1",
+                col_rest,
+                flags=re.IGNORECASE,
+            )
+
+            # Promover PK + AUTOINCREMENT si aplica (incluyendo PK de una sola columna declarada a nivel de tabla en MSSQL/PG/MySQL)
+            is_single_alter_pk = (len(alter_pks) == 1 and alter_pks[0].lower() == col_lower)
+            is_single_table_auto_pk = (table_level_single_pk == col_lower and is_auto)
+            if has_inline_pk:
+                has_pk = True
+                if is_auto:
+                    col_rest = re.sub(r"^\s*\S+", "INTEGER", col_rest, count=1)
+                    col_rest = re.sub(r"\bPRIMARY\s+KEY\b", "PRIMARY KEY AUTOINCREMENT", col_rest, count=1, flags=re.IGNORECASE)
+            elif (is_single_alter_pk or is_single_table_auto_pk) and not has_pk:
+                has_pk = True
+                if is_single_alter_pk:
+                    consumed_alter_pk = True
+                if is_single_table_auto_pk:
+                    promoted_table_pk = True
+                if is_auto:
+                    # En SQLite AUTOINCREMENT exige exactamente INTEGER PRIMARY KEY AUTOINCREMENT
+                    col_rest = re.sub(r"^\s*\S+", "INTEGER", col_rest, count=1)
+                    col_rest = re.sub(r"\bNOT\s+NULL\b", "", col_rest, flags=re.IGNORECASE).strip()
+                    col_rest = f"{col_rest} PRIMARY KEY AUTOINCREMENT"
+                else:
+                    col_rest = f"{col_rest} PRIMARY KEY"
+
+            col_rest = re.sub(r"\s+", " ", col_rest).strip()
+            sqlite_items.append(f"{quote_identifier(col_name, 'sqlite')} {col_rest}{enum_check}".strip())
+
+        # Fusionar restricciones pendientes de ALTER TABLE (típico de phpMyAdmin / XAMPP)
+        if not has_pk and not consumed_alter_pk and alter_pks:
+            pk_sql = ", ".join(quote_identifier(c, "sqlite") for c in alter_pks)
+            sqlite_items.append(f"PRIMARY KEY ({pk_sql})")
+
+        for uk_cols in alter_uks:
+            if uk_cols:
+                uk_sql = ", ".join(quote_identifier(c, "sqlite") for c in uk_cols)
+                sqlite_items.append(f"UNIQUE ({uk_sql})")
+
+        for fk_clause in alter_fks:
+            sqlite_items.append(fk_clause)
+
+        for idx_name, idx_cols in alter_indexes:
+            if idx_cols:
+                clean_idx = idx_name or f"idx_{to_snake_case(table_name)}_{idx_counter}"
+                idx_counter += 1
+                cols_sql = ", ".join(quote_identifier(c, "sqlite") for c in idx_cols)
+                extra_indexes.append(
+                    f"CREATE INDEX IF NOT EXISTS {quote_identifier(clean_idx, 'sqlite')} ON {quote_identifier(table_name, 'sqlite')} ({cols_sql})"
+                )
+
+        create_sql = (
+            f"CREATE TABLE IF NOT EXISTS {quote_identifier(table_name, 'sqlite')} (\n  "
+            + ",\n  ".join(sqlite_items)
+            + "\n)"
+        )
+        return create_sql, extra_indexes
+
+    def import_sql_dump(
+        self,
+        sql_content: str,
+        filename: str = "importado.sql",
+        db_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Importa cualquier archivo .sql / .mysql (MariaDB, XAMPP/phpMyAdmin, MySQL, PostgreSQL,
+        SQL Server o SQLite), normaliza su DDL/DML para SQLite, crea un proyecto aislado con
+        sus tablas, relaciones y datos listos para consultar, y reconstruye el diagrama ER/Chen.
+        """
+        if not sql_content or not sql_content.strip():
+            raise ValueError("El archivo SQL está vacío.")
+
+        detected_dialect = self._detect_dump_dialect(sql_content, filename)
+        sql_without_copy, pg_copy_inserts = self._extract_pg_copy_inserts(sql_content)
+        preprocessed = self._preprocess_sql_dump(sql_without_copy)
+        statements = split_sql_statements(preprocessed)
+        if not statements and not pg_copy_inserts:
+            raise ValueError("No se encontraron sentencias SQL ejecutables en el archivo.")
+
+        # 1. Determinar nombre del proyecto/BD
+        detected_db: Optional[str] = None
+        if db_name and db_name.strip():
+            detected_db = to_snake_case(db_name.strip())
+
+        if not detected_db:
+            for stmt in statements:
+                m_use = re.match(r"^\s*USE\s+((?:\"[^\"]+\"|\w+))", stmt, flags=re.IGNORECASE)
+                if m_use:
+                    detected_db = to_snake_case(self._clean_ident(m_use.group(1)))
+                    break
+                m_cdb = re.match(
+                    r"^\s*CREATE\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:\"[^\"]+\"|\w+))",
+                    stmt,
+                    flags=re.IGNORECASE,
+                )
+                if m_cdb:
+                    detected_db = to_snake_case(self._clean_ident(m_cdb.group(1)))
+                    break
+
+        clean_db = detected_db or to_snake_case(Path(filename).stem) or "base_importada"
+
+        # 2. Primera pasada: recolectar ALTER TABLE (phpMyAdmin/MariaDB) y clasificar sentencias
+        alter_meta: Dict[str, Dict[str, Any]] = {}
+
+        def _get_alter(tbl: str) -> Dict[str, Any]:
+            key = tbl.lower()
+            if key not in alter_meta:
+                alter_meta[key] = {
+                    "primary_keys": [],
+                    "unique_keys": [],
+                    "foreign_keys": [],
+                    "auto_inc_cols": set(),
+                    "indexes": [],
+                }
+            return alter_meta[key]
+
+        create_table_stmts: List[Tuple[str, str]] = []
+        create_view_stmts: List[str] = []
+        create_index_stmts: List[str] = []
+        dml_stmts: List[str] = []
+
+        ignored_prefixes = (
+            "SET ",
+            "START TRANSACTION",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "LOCK TABLES",
+            "UNLOCK TABLES",
+            "DELIMITER",
+            "GO",
+            "CREATE DATABASE",
+            "CREATE SCHEMA",
+            "CREATE SEQUENCE",
+            "ALTER SEQUENCE",
+            "DROP SEQUENCE",
+            "CREATE EXTENSION",
+            "ALTER SESSION",
+            "DROP DATABASE",
+            "DROP SCHEMA",
+            "USE ",
+            "DROP TABLE",
+            "DROP VIEW",
+            "PRAGMA ",
+            "SHOW ",
+            "ANALYZE ",
+            "OPTIMIZE ",
+            "FLUSH ",
+            "GRANT ",
+            "REVOKE ",
+            "COMMENT ON ",
+            "EXEC ",
+            "EXECUTE ",
+        )
+
+        for stmt in statements:
+            s_strip = stmt.strip()
+            if not s_strip:
+                continue
+            s_upper = re.sub(r"\s+", " ", s_strip).upper()
+
+            if any(s_upper == p.strip() or s_upper.startswith(p) for p in ignored_prefixes):
+                continue
+
+            # Ignorar SELECT de configuración de pg_dump (ej. SELECT pg_catalog.set_config..., SELECT setval...)
+            if s_upper.startswith("SELECT ") and ("PG_CATALOG" in s_upper or "SETVAL(" in s_upper):
+                continue
+
+            # Ignorar DML sobre sqlite_sequence en dumps de SQLite
+            if "SQLITE_SEQUENCE" in s_upper:
+                continue
+
+            # ALTER TABLE (recolectar PK, UNIQUE, KEY, FK, AUTO_INCREMENT — soporta phpMyAdmin, PostgreSQL, SQL Server WITH CHECK y Oracle)
+            m_alt = re.match(
+                r"^\s*ALTER\s+TABLE\s+(?:ONLY\s+)?((?:[\"\[\w]+\.)?[\"\[\w]+)\s+(?:WITH\s+(?:NO)?CHECK\s+)?(.+)$",
+                s_strip,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if m_alt:
+                tbl = self._clean_ident(m_alt.group(1))
+                info = _get_alter(tbl)
+                actions = self._split_top_level_commas(m_alt.group(2))
+                for act in actions:
+                    act_s = act.strip()
+                    if not act_s:
+                        continue
+                    # ADD PRIMARY KEY (...)
+                    m_pk = re.match(
+                        r"^ADD\s+(?:CONSTRAINT\s+(?:\"[^\"]+\"|\w+)\s+)?PRIMARY\s+KEY\s*(?:USING\s+\w+\s+)?\((.+)\)",
+                        act_s,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    if m_pk:
+                        info["primary_keys"] = self._extract_col_list(m_pk.group(1))
+                        continue
+                    # ADD UNIQUE KEY / INDEX ... (...)
+                    m_uk = re.match(
+                        r"^ADD\s+(?:CONSTRAINT\s+(?:\"[^\"]+\"|\w+)\s+)?UNIQUE\s*(?:KEY|INDEX)?\s*(?:(?:\"[^\"]+\"|\w+)\s+)?(?:USING\s+\w+\s+)?\((.+)\)",
+                        act_s,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    if m_uk:
+                        cols = self._extract_col_list(m_uk.group(1))
+                        if cols:
+                            info["unique_keys"].append(cols)
+                        continue
+                    # ADD [CONSTRAINT name] FOREIGN KEY (...) REFERENCES ...
+                    m_fk = re.match(
+                        r"^ADD\s+((?:CONSTRAINT\s+(?:\"[^\"]+\"|\w+)\s+)?FOREIGN\s+KEY\s*\(.+)$",
+                        act_s,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    if m_fk:
+                        fk_sql = m_fk.group(1).strip()
+                        fk_sql = re.sub(r"\bMATCH\s+(?:FULL|PARTIAL|SIMPLE)\b", "", fk_sql, flags=re.IGNORECASE)
+                        fk_sql = re.sub(
+                            r"\bREFERENCES\s+(?:\"[^\"]+\"|\w+)\.((?:\"[^\"]+\"|\w+))",
+                            r"REFERENCES \1",
+                            fk_sql,
+                            flags=re.IGNORECASE,
+                        )
+                        info["foreign_keys"].append(re.sub(r"\s+", " ", fk_sql).strip())
+                        continue
+                    # ADD KEY / INDEX ...
+                    m_idx = re.match(
+                        r"^ADD\s+(?:(?:FULLTEXT|SPATIAL)\s+)?(?:KEY|INDEX)\s+(?:((?:\"[^\"]+\"|\w+))\s+)?(?:USING\s+\w+\s+)?\((.+)\)",
+                        act_s,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    if m_idx:
+                        idx_name = self._clean_ident(m_idx.group(1)) if m_idx.group(1) else ""
+                        cols = self._extract_col_list(m_idx.group(2))
+                        if cols:
+                            info["indexes"].append((idx_name, cols))
+                        continue
+                    # MODIFY / CHANGE ... AUTO_INCREMENT
+                    m_mod = re.match(
+                        r"^(?:MODIFY|CHANGE)\s+(?:COLUMN\s+)?((?:\"[^\"]+\"|\w+))\s+.*?\bAUTO_INCREMENT\b",
+                        act_s,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    if m_mod:
+                        info["auto_inc_cols"].add(self._clean_ident(m_mod.group(1)).lower())
+                        continue
+                continue
+
+            # CREATE TABLE
+            m_ct = re.match(
+                r"^\s*CREATE\s+(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:[\"\[\w]+\.)?[\"\[\w]+)\s*\(",
+                s_strip,
+                flags=re.IGNORECASE,
+            )
+            if m_ct:
+                tbl = self._clean_ident(m_ct.group(1))
+                create_table_stmts.append((tbl, s_strip))
+                continue
+
+            # CREATE VIEW
+            if re.match(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\w+\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:SQL\s+SECURITY\s+\w+\s+)?VIEW\b", s_strip, flags=re.IGNORECASE):
+                v_clean = re.sub(
+                    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\w+\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:SQL\s+SECURITY\s+\w+\s+)?VIEW\b",
+                    "CREATE VIEW IF NOT EXISTS",
+                    s_strip,
+                    flags=re.IGNORECASE,
+                )
+                create_view_stmts.append(v_clean)
+                continue
+
+            # CREATE INDEX
+            if re.match(r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\b", s_strip, flags=re.IGNORECASE):
+                idx_clean = re.sub(r"\bUSING\s+(?:BTREE|HASH|GIN|GIST)\b", "", s_strip, flags=re.IGNORECASE)
+                create_index_stmts.append(idx_clean)
+                continue
+
+            # INSERT / REPLACE / UPDATE / DELETE
+            if re.match(r"^\s*(?:INSERT|REPLACE|UPDATE|DELETE)\b", s_strip, flags=re.IGNORECASE):
+                dml = re.sub(r"^\s*INSERT\s+IGNORE\s+INTO\b", "INSERT OR IGNORE INTO", s_strip, flags=re.IGNORECASE)
+                # Quitar prefijo de esquema en INSERT INTO "db"."tabla"
+                dml = re.sub(
+                    r"^(\s*(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+)(?:\"[^\"]+\"|\w+)\.((?:\"[^\"]+\"|\w+))",
+                    r"\1\2",
+                    dml,
+                    flags=re.IGNORECASE,
+                )
+                dml_stmts.append(dml)
+                continue
+
+        if pg_copy_inserts:
+            dml_stmts.extend(pg_copy_inserts)
+
+        if not create_table_stmts and not create_view_stmts:
+            raise ValueError(
+                "No se detectaron sentencias CREATE TABLE válidas en el archivo .sql. "
+                "Asegúrate de importar un volcado que incluya la estructura de tablas."
+            )
+
+        # 3. Preparar carpeta del proyecto y archivo .db limpio (con respaldo si existía)
+        db_file = self._db_path(clean_db)
+        meta_file = self._meta_path(clean_db)
+        if db_file.exists():
+            self._create_pre_migration_backup(clean_db, db_file, 1)
+            db_file.unlink()
+        if meta_file.exists():
+            meta_file.unlink()
+
+        warnings: List[str] = []
+        extra_indexes_all: List[str] = []
+
+        # 4. Ejecutar DDL + DML en SQLite
+        with self._connect(db_file) as conn:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            cur = conn.cursor()
+
+            for tbl_name, raw_ct in create_table_stmts:
+                info = alter_meta.get(tbl_name.lower(), {})
+                norm_ct, extra_idxs = self._normalize_create_table_for_sqlite(raw_ct, info)
+                extra_indexes_all.extend(extra_idxs)
+                try:
+                    cur.execute(norm_ct)
+                except sqlite3.Error as exc:
+                    warnings.append(f"Tabla '{tbl_name}': {exc}")
+
+            for idx_sql in extra_indexes_all + create_index_stmts:
+                try:
+                    cur.execute(idx_sql)
+                except sqlite3.Error as exc:
+                    warnings.append(f"Índice omitido: {exc}")
+
+            for view_sql in create_view_stmts:
+                try:
+                    cur.execute(view_sql)
+                except sqlite3.Error as exc:
+                    warnings.append(f"Vista omitida: {exc}")
+
+            for dml in dml_stmts:
+                try:
+                    cur.execute(dml)
+                except sqlite3.Error as exc:
+                    warnings.append(f"Fila/DML omitido: {exc}")
+
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+        # 5. Introspección y auditoría
+        contract = self._introspect_sqlite_file(clean_db, db_file)
+        if not contract.tables and not contract.views:
+            first_warn = warnings[0] if warnings else "Error de sintaxis SQL no reconocido."
+            raise ValueError(f"No se pudo importar ninguna tabla desde '{filename}'. Detalle: {first_warn}")
+
+        contract.title = f"BD Importada ({clean_db})"
+        contract.description = (
+            f"Importada desde '{filename}' (dialecto detectado: {detected_dialect.upper()} · {len(contract.tables)} tablas)."
+        )
+        if detected_dialect in ("sqlite", "mysql", "postgresql", "sqlserver"):
+            contract.dialect = detected_dialect  # type: ignore[assignment]
+        contract.is_deployed = True
+        self.auditor.audit_schema(contract)
+
+        # Contar filas totales importadas
+        total_rows = 0
+        with self._connect(db_file) as conn:
+            cur = conn.cursor()
+            for t in contract.tables:
+                try:
+                    cur.execute(f"SELECT COUNT(*) FROM {quote_identifier(t.name, 'sqlite')}")
+                    total_rows += int(cur.fetchone()[0])
+                except sqlite3.Error:
+                    pass
+
+        # Guardar copia del dump original dentro de la carpeta del proyecto
+        proj_dir = self._project_dir(clean_db)
+        (proj_dir / f"{clean_db}_importado.sql").write_text(sql_content, encoding="utf-8")
+
+        table_list = ", ".join(t.name for t in contract.tables)
+        first_table = contract.tables[0].name if contract.tables else ""
+        starter_sql = (
+            f"-- Base de datos importada desde: {filename}\n"
+            f"-- Proyecto: {clean_db} | {len(contract.tables)} tablas | {total_rows} filas cargadas\n"
+            f"-- Tablas disponibles: {table_list}\n"
+            f"-- Escribe tus consultas SELECT aquí y pulsa \"Ejecutar SQL\" (Ctrl+Enter)\n\n"
+            + (f"SELECT * FROM {quote_identifier(first_table, 'sqlite')} LIMIT 20;\n" if first_table else "")
+        )
+
+        meta_file.write_text(
+            json.dumps(contract.model_dump(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.save_project_bundle(contract, active_sql_script=starter_sql)
+
+        return {
+            "imported": True,
+            "db_name": clean_db,
+            "detected_dialect": detected_dialect,
+            "table_count": len(contract.tables),
+            "total_rows": total_rows,
+            "starter_sql": starter_sql,
+            "warnings": warnings,
             "schema_contract": contract.model_dump(),
             "ddl_previews": self.transpiler.build_all_ddl_previews(contract),
             "history": self.get_version_history(clean_db),
@@ -963,6 +1955,8 @@ class DatabaseEngine:
         clean = to_snake_case(db_name)
         if not clean:
             raise ValueError("Nombre de base de datos no válido.")
+        if clean == "backups":
+            raise ValueError("No se puede eliminar la carpeta reservada de respaldos ('backups').")
         deleted_files: List[str] = []
         proj_dir = self.workspaces_dir / clean
         if proj_dir.exists() and proj_dir.is_dir():
@@ -1094,6 +2088,85 @@ class DatabaseEngine:
             "synthetic_notice": "Datos sintéticos generados determinísticamente respetando integridad referencial y restricciones UNIQUE.",
         }
 
+    _MOCK_NOMBRES = (
+        "Elena Martínez",
+        "Carlos Mendoza",
+        "Lucía Fernández",
+        "Javier Ortega",
+        "Sofía Navarro",
+        "Miguel Ángel Ruiz",
+        "Carmen Salgado",
+        "Alejandro Torres",
+        "Paula Domínguez",
+        "David Herrera",
+        "Valeria Castro",
+        "Daniel Morales",
+        "Irene Delgado",
+        "Pablo Serrano",
+        "Clara Giménez",
+        "Adrián Molina",
+    )
+    _MOCK_MARCAS_VEHICULO = (
+        ("Toyota", "Corolla Hybrid"),
+        ("Volkswagen", "Golf TDI"),
+        ("Seat", "León FR"),
+        ("Renault", "Clio E-Tech"),
+        ("Peugeot", "3008 Allure"),
+        ("Ford", "Focus ST-Line"),
+        ("Hyundai", "Tucson Maxx"),
+        ("Mazda", "CX-5 Zenith"),
+        ("Audi", "A3 Sportback"),
+        ("BMW", "Serie 3 320d"),
+        ("Kia", "Sportage Drive"),
+        ("Volvo", "XC40 Recharge"),
+    )
+    _MOCK_PIEZAS_TALLER = (
+        ("Kit Pastillas de Freno Cerámicas", "Juego delantero de alta fricción homologado ECE-R90", 68.50),
+        ("Filtro de Aceite Sintético LongLife", "Cartucho filtrante microporoso con válvula antirretorno", 18.90),
+        ("Batería AGM Start-Stop 70Ah", "Batería de arranque en frío 760A libre de mantenimiento", 145.00),
+        ("Amortiguador Hidráulico Gas Delantero", "Columna McPherson presurizada de doble tubo", 112.40),
+        ("Correa de Distribución Reforzada + Bomba", "Kit completo de sincronización con tensor metálico", 215.80),
+        ("Bujía de Encendido Iridio Laser", "Electrodo central de iridio de alta durabilidad", 24.50),
+        ("Disco de Freno Ventilado 300mm", "Disco tratado térmicamente contra alabeo", 89.00),
+        ("Embrague Bimasa Completo", "Plato de presión, disco orgánico y cojinete hidráulico", 340.00),
+        ("Radiador de Refrigeración Aluminio", "Núcleo soldado de alto caudal térmico", 164.25),
+        ("Sensor Sonda Lambda Banda Ancha", "Sonda de oxígeno pre-catalizador de 5 hilos", 96.70),
+        ("Alternador Trifásico 140A", "Generador con regulador electrónico integrado", 228.00),
+        ("Filtro de Habitáculo Carbón Activo", "Retención de polen, partículas PM2.5 y gases", 26.30),
+    )
+    _MOCK_DIAGNOSTICOS_TALLER = (
+        "Sustitución de pastillas y discos delanteros por vibración en frenada; purgado de circuito DOT4.",
+        "Revisión periódica de 60.000 km: cambio de aceite 5W30, filtro de aire, polen y reseteo de intervalo.",
+        "Fallo de arranque en frío: comprobación de caída de tensión y reemplazo de batería AGM 70Ah.",
+        "Cambio de kit de distribución completo y bomba de agua preventiva; ajuste de tensión nominal.",
+        "Ruido en suspensión delantera derecha: sustitución de pareja de amortiguadores y alineado láser.",
+        "Testigo de gestión motor activo (P0135): reemplazo de sonda lambda primaria y borrado de códigos DTC.",
+    )
+    _MOCK_LIBROS_CATALOGO = (
+        ("Cien años de soledad", "Editorial Sudamericana"),
+        ("El laberinto de los espíritus", "Planeta"),
+        ("Sistemas de Bases de Datos Relacionales", "Reverté Técnica"),
+        ("El nombre de la rosa", "Lumen"),
+        ("Ficciones y Artificios", "Alianza Editorial"),
+        ("Arquitectura Limpia de Software", "Anaya Multimedia"),
+        ("La sombra del viento", "Booket"),
+        ("Rayuela", "Alfaguara"),
+        ("Diseño de Algoritmos y Grafos", "McGraw-Hill"),
+        ("Crónica de una muerte anunciada", "Debolsillo"),
+        ("Los detectives salvajes", "Anagrama"),
+        ("Teoría Relacional de E.F. Codd", "Prensa Universitaria"),
+    )
+    _MOCK_ESPECIALIDADES_MEDICAS = (
+        "Cardiología Clínica",
+        "Traumatología y Ortopedia",
+        "Dermatología Avanzada",
+        "Medicina Interna",
+        "Neurología",
+        "Pediatría",
+        "Oftalmología",
+    )
+    _MOCK_CIUDADES = ("Madrid", "Barcelona", "Valencia", "Sevilla", "Bilbao", "Zaragoza", "Málaga", "Valladolid")
+
     def _synthesize_column_value(
         self, table_name: str, col: ColumnModel, idx: int
     ) -> Any:
@@ -1101,84 +2174,13 @@ class DatabaseEngine:
         t = table_name.lower()
         ut = col.data_type.upper()
 
-        nombres_persona = [
-            "Elena Martínez",
-            "Carlos Mendoza",
-            "Lucía Fernández",
-            "Javier Ortega",
-            "Sofía Navarro",
-            "Miguel Ángel Ruiz",
-            "Carmen Salgado",
-            "Alejandro Torres",
-            "Paula Domínguez",
-            "David Herrera",
-            "Valeria Castro",
-            "Daniel Morales",
-            "Irene Delgado",
-            "Pablo Serrano",
-            "Clara Giménez",
-            "Adrián Molina",
-        ]
-        marcas_vehiculo = [
-            ("Toyota", "Corolla Hybrid"),
-            ("Volkswagen", "Golf TDI"),
-            ("Seat", "León FR"),
-            ("Renault", "Clio E-Tech"),
-            ("Peugeot", "3008 Allure"),
-            ("Ford", "Focus ST-Line"),
-            ("Hyundai", "Tucson Maxx"),
-            ("Mazda", "CX-5 Zenith"),
-            ("Audi", "A3 Sportback"),
-            ("BMW", "Serie 3 320d"),
-            ("Kia", "Sportage Drive"),
-            ("Volvo", "XC40 Recharge"),
-        ]
-        piezas_taller = [
-            ("Kit Pastillas de Freno Cerámicas", "Juego delantero de alta fricción homologado ECE-R90", 68.50),
-            ("Filtro de Aceite Sintético LongLife", "Cartucho filtrante microporoso con válvula antirretorno", 18.90),
-            ("Batería AGM Start-Stop 70Ah", "Batería de arranque en frío 760A libre de mantenimiento", 145.00),
-            ("Amortiguador Hidráulico Gas Delantero", "Columna McPherson presurizada de doble tubo", 112.40),
-            ("Correa de Distribución Reforzada + Bomba", "Kit completo de sincronización con tensor metálico", 215.80),
-            ("Bujía de Encendido Iridio Laser", "Electrodo central de iridio de alta durabilidad", 24.50),
-            ("Disco de Freno Ventilado 300mm", "Disco tratado térmicamente contra alabeo", 89.00),
-            ("Embrague Bimasa Completo", "Plato de presión, disco orgánico y cojinete hidráulico", 340.00),
-            ("Radiador de Refrigeración Aluminio", "Núcleo soldado de alto caudal térmico", 164.25),
-            ("Sensor Sonda Lambda Banda Ancha", "Sonda de oxígeno pre-catalizador de 5 hilos", 96.70),
-            ("Alternador Trifásico 140A", "Generador con regulador electrónico integrado", 228.00),
-            ("Filtro de Habitáculo Carbón Activo", "Retención de polen, partículas PM2.5 y gases", 26.30),
-        ]
-        diagnosticos_taller = [
-            "Sustitución de pastillas y discos delanteros por vibración en frenada; purgado de circuito DOT4.",
-            "Revisión periódica de 60.000 km: cambio de aceite 5W30, filtro de aire, polen y reseteo de intervalo.",
-            "Fallo de arranque en frío: comprobación de caída de tensión y reemplazo de batería AGM 70Ah.",
-            "Cambio de kit de distribución completo y bomba de agua preventiva; ajuste de tensión nominal.",
-            "Ruido en suspensión delantera derecha: sustitución de pareja de amortiguadores y alineado láser.",
-            "Testigo de gestión motor activo (P0135): reemplazo de sonda lambda primaria y borrado de códigos DTC.",
-        ]
-        libros_catalogo = [
-            ("Cien años de soledad", "Editorial Sudamericana"),
-            ("El laberinto de los espíritus", "Planeta"),
-            ("Sistemas de Bases de Datos Relacionales", "Reverté Técnica"),
-            ("El nombre de la rosa", "Lumen"),
-            ("Ficciones y Artificios", "Alianza Editorial"),
-            ("Arquitectura Limpia de Software", "Anaya Multimedia"),
-            ("La sombra del viento", "Booket"),
-            ("Rayuela", "Alfaguara"),
-            ("Diseño de Algoritmos y Grafos", "McGraw-Hill"),
-            ("Crónica de una muerte anunciada", "Debolsillo"),
-            ("Los detectives salvajes", "Anagrama"),
-            ("Teoría Relacional de E.F. Codd", "Prensa Universitaria"),
-        ]
-        especialidades_medicas = [
-            "Cardiología Clínica",
-            "Traumatología y Ortopedia",
-            "Dermatología Avanzada",
-            "Medicina Interna",
-            "Neurología",
-            "Pediatría",
-            "Oftalmología",
-        ]
-        ciudades = ["Madrid", "Barcelona", "Valencia", "Sevilla", "Bilbao", "Zaragoza", "Málaga", "Valladolid"]
+        nombres_persona = self._MOCK_NOMBRES
+        marcas_vehiculo = self._MOCK_MARCAS_VEHICULO
+        piezas_taller = self._MOCK_PIEZAS_TALLER
+        diagnosticos_taller = self._MOCK_DIAGNOSTICOS_TALLER
+        libros_catalogo = self._MOCK_LIBROS_CATALOGO
+        especialidades_medicas = self._MOCK_ESPECIALIDADES_MEDICAS
+        ciudades = self._MOCK_CIUDADES
 
         # Valores CHAR(n) acotados (ej. CHAR(1) cubierta='S', CHAR(3) cod_instalacion='I01', CHAR(9) dni/telefono)
         if ut == "CHAR" and col.length:
@@ -1195,7 +2197,7 @@ class DatabaseEngine:
         # Identificadores únicos y códigos
         if "dni" in c or "nif" in c or "cif" in c:
             letras = "TRWAGMYFPDXBNJZSQVHLCKE"
-            num = 34000000 + idx * 1379 + (abs(hash(table_name)) % 900)
+            num = 34000000 + idx * 1379 + (zlib.crc32(table_name.encode("utf-8")) % 900)
             return f"{num}{letras[num % 23]}"[:9]
 
         if "matricula" in c and "vehic" in t:
@@ -1622,26 +2624,42 @@ class DatabaseEngine:
                 s,
                 flags=re.IGNORECASE,
             )
-            # Eliminar CHARACTER SET / COLLATE a nivel de columna
-            s = re.sub(r"\bCHARACTER\s+SET\s+[a-zA-Z0-9_]+\b", "", s, flags=re.IGNORECASE)
-            s = re.sub(r"\bCOLLATE\s+[a-zA-Z0-9_]+\b", "", s, flags=re.IGNORECASE)
-            s = re.sub(r"\bUNSIGNED\b", "", s, flags=re.IGNORECASE)
-            # Traducir AUTO_INCREMENT a sintaxis válida SQLite
-            s = re.sub(
-                r"\b(?:INT|INTEGER|BIGINT|SMALLINT|TINYINT)\s+AUTO_INCREMENT\s+PRIMARY\s+KEY\b",
-                "INTEGER PRIMARY KEY AUTOINCREMENT",
-                s,
-                flags=re.IGNORECASE,
-            )
-            s = re.sub(
-                r"\b(?:INT|INTEGER|BIGINT|SMALLINT|TINYINT)\s+PRIMARY\s+KEY\s+AUTO_INCREMENT\b",
-                "INTEGER PRIMARY KEY AUTOINCREMENT",
-                s,
-                flags=re.IGNORECASE,
-            )
-            s = re.sub(r"\bAUTO_INCREMENT\b", "AUTOINCREMENT", s, flags=re.IGNORECASE)
-            # Traducir SERIAL PRIMARY KEY de PostgreSQL
-            s = re.sub(r"\bSERIAL\s+PRIMARY\s+KEY\b", "INTEGER PRIMARY KEY AUTOINCREMENT", s, flags=re.IGNORECASE)
+            # Aplicar normalización MySQL -> SQLite únicamente fuera de cadenas entre comillas simples
+            def _norm_outside_quotes(sql_in: str) -> str:
+                parts = re.split(r"('(?:''|[^'])*')", sql_in)
+                for idx_p in range(0, len(parts), 2):
+                    seg = parts[idx_p]
+                    seg = re.sub(r"\bCHARACTER\s+SET\s+[a-zA-Z0-9_]+\b", "", seg, flags=re.IGNORECASE)
+                    seg = re.sub(
+                        r"\bCOLLATE\s+(?!NOCASE\b|BINARY\b|RTRIM\b)[a-zA-Z0-9_]+\b",
+                        "",
+                        seg,
+                        flags=re.IGNORECASE,
+                    )
+                    seg = re.sub(r"\bUNSIGNED\b", "", seg, flags=re.IGNORECASE)
+                    seg = re.sub(
+                        r"\b(?:INT|INTEGER|BIGINT|SMALLINT|TINYINT)\s+AUTO_INCREMENT\s+PRIMARY\s+KEY\b",
+                        "INTEGER PRIMARY KEY AUTOINCREMENT",
+                        seg,
+                        flags=re.IGNORECASE,
+                    )
+                    seg = re.sub(
+                        r"\b(?:INT|INTEGER|BIGINT|SMALLINT|TINYINT)\s+PRIMARY\s+KEY\s+AUTO_INCREMENT\b",
+                        "INTEGER PRIMARY KEY AUTOINCREMENT",
+                        seg,
+                        flags=re.IGNORECASE,
+                    )
+                    seg = re.sub(r"\bAUTO_INCREMENT\b", "AUTOINCREMENT", seg, flags=re.IGNORECASE)
+                    seg = re.sub(
+                        r"\bSERIAL\s+PRIMARY\s+KEY\b",
+                        "INTEGER PRIMARY KEY AUTOINCREMENT",
+                        seg,
+                        flags=re.IGNORECASE,
+                    )
+                    parts[idx_p] = seg
+                return "".join(parts)
+
+            s = _norm_outside_quotes(s)
 
         return s
 
@@ -1940,8 +2958,9 @@ class DatabaseEngine:
 
             # Rama 1 (Híbrida): Solo DDL CREATE (sin INSERT/DML ni DROP/ALTER) sobre una BD que ya tiene filas -> migrar preservando datos
             if ddl_stmts and not dml_stmts and not destructive_ddl_stmts and existing_rows > 0 and db_file_upd.exists():
+                start_mig = time.perf_counter()
+                deploy_res: Optional[Dict[str, Any]] = None
                 try:
-                    start_mig = time.perf_counter()
                     prev_contract = self.load_or_introspect_schema(target_update_db)
                     ddl_only_sql = ";\n".join(ddl_stmts) + ";"
                     parsed_contract = self.transpiler.parse_ddl_to_contract(ddl_only_sql, base_contract=prev_contract)
@@ -1953,7 +2972,14 @@ class DatabaseEngine:
                         populate_mock_data=False,
                         confirmed_destructive=True,
                     )
+                except Exception:
+                    # Si la migración incremental no es viable (ej. cambio incompatible de PK/FK),
+                    # pasar automáticamente a Rama 2: Reconstrucción limpia atómica (con backup ya creado).
+                    deploy_res = None
+
+                if deploy_res is not None:
                     # Si el script también incluía SELECT al final, ejecutar la última consulta SELECT
+                    # fuera del try/except de migración para que un error en SELECT no dispare clean_rebuild.
                     sel_columns: List[str] = []
                     sel_rows: List[Dict[str, Any]] = []
                     sel_rowcount = 0
@@ -2009,10 +3035,6 @@ class DatabaseEngine:
                         "project_dir": deploy_res.get("project_dir"),
                         "saved_files": deploy_res.get("saved_files"),
                     }
-                except Exception:
-                    # Si la migración incremental no es viable (ej. cambio incompatible de PK/FK),
-                    # pasar automáticamente a Rama 2: Reconstrucción limpia atómica (con backup ya creado).
-                    pass
 
             # Rama 2 (Híbrida): Reconstrucción limpia atómica (BEGIN -> DROP existentes -> ejecutar script -> FK check -> COMMIT)
             if ddl_stmts:
@@ -2021,15 +3043,26 @@ class DatabaseEngine:
 
         # 1. Revisar cada sentencia con el Escudo Anti-Desastres antes de ejecutar
         if not confirmed_dangerous:
+            shield_db = current_db
             for stmt in statements:
+                m_sh_use = re.match(
+                    r"^(?:USE|CREATE\s+DATABASE\s+(?:IF\s+NOT\s+EXISTS\s+)?)\s*[`\"'\[]?([a-zA-Z0-9_]+)[`\"'\]]?",
+                    stmt.strip(),
+                    flags=re.IGNORECASE,
+                )
+                if m_sh_use and allow_db_switch != "stay":
+                    cand_sh = to_snake_case(m_sh_use.group(1))
+                    if cand_sh:
+                        shield_db = cand_sh
+                    continue
                 safety = self.auditor.inspect_sql_safety(stmt)
                 if safety.get("is_dangerous"):
                     target_table = safety.get("target_table", "")
                     affected_rows = 0
                     dependent_impacts: List[Dict[str, Any]] = []
-                    db_file_check = self._db_path(current_db)
+                    db_file_check = self._db_path(shield_db)
                     if db_file_check.exists():
-                        contract = self.load_or_introspect_schema(current_db)
+                        contract = self.load_or_introspect_schema(shield_db)
                         with self._connect(db_file_check) as conn:
                             cur = conn.cursor()
                             try:
@@ -2106,6 +3139,7 @@ class DatabaseEngine:
             db_file_target = self._db_path(target_db)
             conn_tx = sqlite3.connect(db_file_target, isolation_level=None)
             conn_tx.row_factory = sqlite3.Row
+            _configure_safe_sqlite_conn(conn_tx, max_seconds=6.0)
             if target_db in rebuild_reset_dbs and target_db not in tx_rebuilt:
                 # Reconstrucción limpia atómica: desactivar FK antes de BEGIN para poder dropear en cualquier orden
                 # dentro de la misma transacción (si algo falla después, ROLLBACK restaura todas las tablas previas).
@@ -2197,10 +3231,21 @@ class DatabaseEngine:
                 # 2d. Sentencias SQL estándar (DDL / DML / SELECT)
                 norm_stmt = self._normalize_sql_for_sqlite(raw_stmt)
                 upper_norm = norm_stmt.strip().upper()
+
+                # Ignorar controles transaccionales manuales (ChemySQL ya envuelve el script en una transacción atómica)
+                if re.match(r"^(?:BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?|START\s+TRANSACTION|COMMIT(?:\s+TRANSACTION)?|END(?:\s+TRANSACTION)?)\b", upper_norm):
+                    execution_log.append(f"Control transaccional gestionado automáticamente: {upper_norm.split()[0]}")
+                    continue
+
                 conn = get_tx_conn(current_db)
                 cur = conn.cursor()
 
-                stmt_is_select = upper_norm.startswith(("SELECT", "PRAGMA", "EXPLAIN", "WITH"))
+                effective_upper = self.auditor._strip_leading_cte(norm_stmt).strip().upper()
+                is_mutating_pragma = upper_norm.startswith("PRAGMA") and "=" in upper_norm
+                stmt_is_select = (
+                    effective_upper.startswith(("SELECT", "EXPLAIN"))
+                    or (upper_norm.startswith("PRAGMA") and not is_mutating_pragma)
+                )
                 stmt_is_ddl = upper_norm.startswith(("CREATE", "ALTER", "DROP"))
 
                 if not stmt_is_select and current_db not in tx_dirty:

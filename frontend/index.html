@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ChemySQL · Estudio Relacional y Laboratorio SQL</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="stylesheet" href="/styles.css?v=31">
+    <link rel="stylesheet" href="/styles.css?v=34">
 </head>
 <body data-app-mode="standard" class="nlp-collapsed">
     <!-- Cabecera Principal de Instrumentación -->
@@ -197,8 +197,9 @@
                             <input id="web-project-file-input" type="file" accept=".chemysql,.json" class="hidden">
                         </div>
                         <div class="workspace-folder-actions">
-                            <button id="btn-import-db" class="btn-tool" type="button" style="flex:1;" title="Importar un archivo SQLite físico (.db / .sqlite) existente desde tu PC">Importar .db</button>
+                            <button id="btn-import-db" class="btn-tool" type="button" style="flex:1;" title="Importar cualquier base de datos o volcado (.sql, .mysql, .mariadb, .pgsql, .tsql, .ora, .ddl, .dump, .db/.sqlite o .chemysql)">Importar BD / .sql</button>
                             <button id="btn-save-db-as" class="btn-tool" type="button" style="flex:1;" title="Exportar una copia física del archivo SQLite (.db) actual">Exportar .db</button>
+                            <input id="web-import-any-input" type="file" accept=".sql,.mysql,.mariadb,.pgsql,.psql,.postgres,.tsql,.mssql,.sqlserver,.ora,.oracle,.plsql,.ddl,.dml,.dump,.txt,.gz,.zip,.db,.sqlite,.sqlite3,.db3,.s3db,.sl3,.chemysql,.json" class="hidden">
                         </div>
                         <div class="workspace-folder-actions">
                             <button id="btn-change-workspace" class="btn-tool" type="button" style="flex:1;" title="Conectar otra carpeta de tu PC para almacenar los proyectos">Cambiar Carpeta</button>
@@ -953,6 +954,21 @@
         </div>
     </div>
 
+    <!-- Overlay Global de Drag & Drop (.sql, .mysql, .db, .sqlite, .chemysql) -->
+    <div id="global-drop-overlay" class="global-drop-overlay hidden" aria-hidden="true">
+        <div class="global-drop-card">
+            <div class="global-drop-icon" aria-hidden="true">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="7 10 12 15 17 10"></polyline>
+                    <line x1="12" y1="15" x2="12" y2="3"></line>
+                </svg>
+            </div>
+            <h3 id="drop-overlay-title" class="global-drop-title">Suelta tu archivo para importarlo en ChemySQL</h3>
+            <p id="drop-overlay-subtitle" class="global-drop-subtitle">Compatible con cualquier BD o volcado: .sql, .mysql, .mariadb, .pgsql, .tsql, .mssql, .ora, .ddl, .dump (MySQL, MariaDB/XAMPP, PostgreSQL, SQL Server, Oracle), .db / .sqlite y .chemysql</p>
+        </div>
+    </div>
+
     <!-- Contenedor de Notificaciones Toast -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
@@ -980,15 +996,15 @@
             <span class="statusbar-sep"></span>
             <button id="btn-lang-toggle" class="statusbar-btn" type="button" title="Cambiar idioma / Switch language">ES · EN</button>
             <span class="statusbar-sep"></span>
-            <span class="statusbar-item">ChemySQL v1.9.1</span>
+            <span class="statusbar-item">ChemySQL v1.10.0</span>
         </div>
     </footer>
 
     <!-- Módulos JavaScript -->
-    <script src="/er_canvas.js?v=31"></script>
-    <script src="/relational_diagram.js?v=32"></script>
-    <script src="/tutor_module.js?v=31"></script>
-    <script src="/sql_editor.js?v=31"></script>
-    <script type="module" src="/app.js?v=31"></script>
+    <script src="/er_canvas.js?v=34"></script>
+    <script src="/relational_diagram.js?v=34"></script>
+    <script src="/tutor_module.js?v=34"></script>
+    <script src="/sql_editor.js?v=34"></script>
+    <script type="module" src="/app.js?v=34"></script>
 </body>
 </html>

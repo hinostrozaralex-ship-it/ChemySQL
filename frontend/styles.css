@@ -3554,3 +3554,64 @@ html[data-viewport="mobile"] body {
 .code-line-gutter {
     font-variant-numeric: tabular-nums;
 }
+
+/* ==========================================================================
+   Global Drag & Drop Import Overlay (.sql / .db / .chemysql)
+   ========================================================================== */
+.global-drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 950;
+    background: rgba(15, 23, 42, 0.72);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    pointer-events: none;
+}
+
+.global-drop-overlay.hidden {
+    display: none;
+}
+
+.global-drop-card {
+    max-width: 460px;
+    width: 100%;
+    padding: 28px 24px;
+    border-radius: 12px;
+    background-color: var(--bg-surface);
+    border: 1.5px dashed var(--accent-blue);
+    box-shadow: var(--shadow-elevated);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+}
+
+.global-drop-icon {
+    width: 48px;
+    height: 48px;
+    border-radius: 10px;
+    background-color: var(--bg-surface-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--accent-blue);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.global-drop-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.global-drop-subtitle {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+}

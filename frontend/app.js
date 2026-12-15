@@ -12,6 +12,7 @@ import {
     escapeHtml,
     readStorage,
     showToast,
+    triggerFileDownload,
     writeStorage,
 } from "./modules/core.js";
 import { exportExplorerTable, exportSQLResults } from "./modules/export_utils.js";
@@ -25,6 +26,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
 
     let erCanvas = null;
     let relDiagram = null;
+    let relDiagramDirty = false;
     let tutorCtrl = null;
     let sqlEditor = null;
     let ddlEditor = null;
@@ -149,12 +151,31 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         bindRelationModal();
         bindShieldModal();
         bindProjectAndDeleteModals();
+        bindGlobalDragAndDrop();
 
         await refreshDatabasesList();
-        if (state.databases.length > 0) {
-            await loadDatabaseProject(state.databases[0].db_name);
-        } else {
-            createBlankProjectContract("nuevo_proyecto", "Nuevo Proyecto", true, true);
+
+        let openedStartup = false;
+        try {
+            const startupRes = await apiFetch("/api/startup-file");
+            if (startupRes && startupRes.has_file) {
+                if (startupRes.imported) {
+                    await applyImportedDatabaseResult(startupRes);
+                    openedStartup = true;
+                } else if (startupRes.error) {
+                    showToast(`No se pudo abrir '${startupRes.filename || "archivo"}': ${startupRes.error}`);
+                }
+            }
+        } catch (_err) {
+            // Sin archivo inicial
+        }
+
+        if (!openedStartup) {
+            if (state.databases.length > 0) {
+                await loadDatabaseProject(state.databases[0].db_name);
+            } else {
+                createBlankProjectContract("nuevo_proyecto", "Nuevo Proyecto", true, true);
+            }
         }
 
         const savedMode = readStorage(STORAGE_KEYS.mode);
@@ -276,12 +297,17 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         const subtitle = document.getElementById("active-project-subtitle");
         const projSelect = document.getElementById("project-select");
 
+        const isEn = state.lang === "en";
         if (badge) {
             if (state.contract.is_deployed) {
-                badge.textContent = `Desplegado en SQLite v${state.contract.version || 1}`;
+                badge.textContent = isEn
+                    ? `Deployed in SQLite v${state.contract.version || 1}`
+                    : `Desplegado en SQLite v${state.contract.version || 1}`;
                 badge.className = "status-pill status-deployed";
             } else {
-                badge.textContent = "Boceto en Revisión (Pendiente de Aprobar)";
+                badge.textContent = isEn
+                    ? "Draft in Review (Pending Approval)"
+                    : "Boceto en Revisión (Pendiente de Aprobar)";
                 badge.className = "status-pill status-draft";
             }
         }
@@ -289,20 +315,22 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
             subtitle.textContent = `${state.contract.db_name}.db · ${state.contract.title}`;
         }
         if (projSelect) {
+            const tblWord = isEn ? "tables" : "tablas";
+            const draftWord = isEn ? "Draft" : "Boceto";
             const exists = state.databases.some((d) => d.db_name === state.contract.db_name);
             let optsHtml = state.databases
                 .map(
                     (d) =>
                         `<option value="${escapeHtml(d.db_name)}" ${
                             d.db_name === state.contract.db_name ? "selected" : ""
-                        }>${escapeHtml(d.db_name)}.db (${d.table_count} tablas)</option>`
+                        }>${escapeHtml(d.db_name)}.db (${d.table_count} ${tblWord})</option>`
                 )
                 .join("");
             if (!exists) {
                 optsHtml =
                     `<option value="${escapeHtml(state.contract.db_name)}" selected>${escapeHtml(
                         state.contract.db_name
-                    )}.db (Boceto)</option>` + optsHtml;
+                    )}.db (${draftWord})</option>` + optsHtml;
             }
             projSelect.innerHTML = optsHtml;
         }
@@ -331,7 +359,13 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         erCanvas.selectedElement = state.selectedElement;
         erCanvas.render(state.contract);
         if (relDiagram) {
-            relDiagram.render(state.contract);
+            const relPane = document.getElementById("view-relational");
+            if (relPane && relPane.classList.contains("active")) {
+                relDiagram.render(state.contract);
+                relDiagramDirty = false;
+            } else {
+                relDiagramDirty = true;
+            }
         }
         syncRelDiagToolbarButtons();
         renderAuditorAlerts();
@@ -355,26 +389,50 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         const modeEl = document.getElementById("status-mode-label");
         const themeEl = document.getElementById("status-theme-label");
 
+        const isEn = state.lang === "en";
         if (dbEl && state.contract) {
-            const verStr = state.contract.is_deployed ? `v${state.contract.version || 1}` : "borrador";
+            const verStr = state.contract.is_deployed
+                ? `v${state.contract.version || 1}`
+                : isEn
+                ? "draft"
+                : "borrador";
             dbEl.textContent = `${state.contract.db_name}.db (${verStr})`;
         }
         if (dotEngine && state.contract) {
             dotEngine.className = `statusbar-dot ${state.contract.is_deployed ? "ok" : "warn"}`;
         }
         if (countsEl) {
-            countsEl.textContent = `${tCount} tabla${tCount === 1 ? "" : "s"} · ${rCount} rel.`;
+            countsEl.textContent = isEn
+                ? `${tCount} table${tCount === 1 ? "" : "s"} · ${rCount} rel.`
+                : `${tCount} tabla${tCount === 1 ? "" : "s"} · ${rCount} rel.`;
         }
         if (audDot && audText) {
             audDot.className = `statusbar-dot ${aCount === 0 ? "ok" : "warn"}`;
-            audText.textContent =
-                aCount === 0 ? "Auditoría: 0 alertas" : `Auditoría: ${aCount} alerta${aCount === 1 ? "" : "s"}`;
+            audText.textContent = isEn
+                ? aCount === 0
+                    ? "Audit: 0 alerts"
+                    : `Audit: ${aCount} alert${aCount === 1 ? "" : "s"}`
+                : aCount === 0
+                ? "Auditoría: 0 alertas"
+                : `Auditoría: ${aCount} alerta${aCount === 1 ? "" : "s"}`;
         }
         if (modeEl) {
-            modeEl.textContent = state.mode === "tutor" ? "Modo Tutor" : "Modo Estándar";
+            modeEl.textContent = isEn
+                ? state.mode === "tutor"
+                    ? "Tutor Mode"
+                    : "Standard Mode"
+                : state.mode === "tutor"
+                ? "Modo Tutor"
+                : "Modo Estándar";
         }
         if (themeEl) {
-            themeEl.textContent = state.theme === "light" ? "Tema Claro" : "Tema Oscuro";
+            themeEl.textContent = isEn
+                ? state.theme === "light"
+                    ? "Light Theme"
+                    : "Dark Theme"
+                : state.theme === "light"
+                ? "Tema Claro"
+                : "Tema Oscuro";
         }
     }
 
@@ -570,14 +628,9 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 lines.push(``);
             });
         }
-        const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `auditoria_${c.db_name || "esquema"}.md`;
-        a.click();
-        URL.revokeObjectURL(url);
-        showToast(`Informe de auditoría exportado: auditoria_${c.db_name || "esquema"}.md`);
+        const mdFilename = `auditoria_${c.db_name || "esquema"}.md`;
+        triggerFileDownload(lines.join("\n"), mdFilename, "text/markdown;charset=utf-8");
+        showToast(`Informe de auditoría exportado: ${mdFilename}`);
     }
 
     function renderAuditorAlerts() {
@@ -951,13 +1004,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 showToast(`Script DDL guardado en: ${res.path}`);
             }
         } catch (_err) {
-            const blob = new Blob([ddl], { type: "text/sql;charset=utf-8" });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = filename;
-            a.click();
-            URL.revokeObjectURL(url);
+            triggerFileDownload(ddl, filename, "text/sql;charset=utf-8");
             showToast(`Script descargado: ${filename}`);
         }
     }
@@ -988,13 +1035,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     );
                 }
             } catch (_saveErr) {
-                const blob = new Blob([exp.content], { type: exp.mime_type || "text/sql;charset=utf-8" });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = exp.filename;
-                a.click();
-                URL.revokeObjectURL(url);
+                triggerFileDownload(exp.content, exp.filename, exp.mime_type || "text/sql;charset=utf-8");
                 showToast(
                     `Descargado ${exp.filename} (${exp.table_count} tablas · ${exp.row_count} registros).`
                 );
@@ -1014,13 +1055,33 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         }
     }
 
+    let _auditMutationSeq = 0;
+
+    function _structuralSignature(contract) {
+        if (!contract) return "";
+        return JSON.stringify({
+            db_name: contract.db_name,
+            title: contract.title,
+            dialect: contract.dialect,
+            collation: contract.collation,
+            tables: (contract.tables || []).map((t) => ({
+                name: t.name,
+                primary_key: t.primary_key,
+                indexes: t.indexes,
+                columns: t.columns,
+            })),
+            views: (contract.views || []).map((v) => ({ name: v.name, select_sql: v.select_sql })),
+            relations: contract.relations || [],
+        });
+    }
+
     async function handleLocalSchemaMutation(contract, runAudit = true, recordHistory = true) {
+        const mySeq = ++_auditMutationSeq;
         state.contract = contract;
         state.contract.is_deployed = false;
         if (!runAudit) {
             if (recordHistory) undoManager.record(state.contract);
             syncAllViews();
-            erCanvas.fitToViewport();
             return;
         }
         try {
@@ -1028,11 +1089,11 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 method: "POST",
                 body: JSON.stringify(state.contract),
             });
+            if (mySeq !== _auditMutationSeq) return;
             state.contract = res.schema_contract;
             state.ddlPreviews = res.ddl_previews;
             if (recordHistory) undoManager.record(state.contract);
             syncAllViews();
-            erCanvas.fitToViewport();
         } catch (err) {
             showToast(`Error al auditar cambios: ${err.message}`);
         }
@@ -1041,9 +1102,18 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
     async function performSchemaUndo() {
         const prev = undoManager.undo();
         if (!prev) return;
+        const wasDeployed = Boolean(state.contract && state.contract.is_deployed);
+        const layoutOnly = _structuralSignature(state.contract) === _structuralSignature(prev);
         state.selectedElement = null;
         if (relDiagram) relDiagram.lastDbKey = "";
-        await handleLocalSchemaMutation(prev, true, false);
+        if (layoutOnly) {
+            prev.is_deployed = wasDeployed;
+            state.contract = prev;
+            syncAllViews();
+            schedulePersistVisualLayout();
+        } else {
+            await handleLocalSchemaMutation(prev, true, false);
+        }
         syncRelDiagToolbarButtons();
         showToast(state.lang === "en" ? "Undo applied to schema." : "Deshacer aplicado al esquema.");
     }
@@ -1051,9 +1121,18 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
     async function performSchemaRedo() {
         const next = undoManager.redo();
         if (!next) return;
+        const wasDeployed = Boolean(state.contract && state.contract.is_deployed);
+        const layoutOnly = _structuralSignature(state.contract) === _structuralSignature(next);
         state.selectedElement = null;
         if (relDiagram) relDiagram.lastDbKey = "";
-        await handleLocalSchemaMutation(next, true, false);
+        if (layoutOnly) {
+            next.is_deployed = wasDeployed;
+            state.contract = next;
+            syncAllViews();
+            schedulePersistVisualLayout();
+        } else {
+            await handleLocalSchemaMutation(next, true, false);
+        }
         syncRelDiagToolbarButtons();
         showToast(state.lang === "en" ? "Redo applied to schema." : "Rehacer aplicado al esquema.");
     }
@@ -1439,6 +1518,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
         // Edición en línea con doble clic
         tbody.querySelectorAll("[data-edit-col]").forEach((td) => {
             td.addEventListener("dblclick", () => {
+                if (td.querySelector("input")) return;
                 const colName = td.getAttribute("data-edit-col");
                 const pkVal = td.getAttribute("data-pk-val");
                 const pkJsonRaw = td.getAttribute("data-pk-json");
@@ -1478,6 +1558,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                                 new_value: newVal,
                             }),
                         });
+                        td.setAttribute("data-raw-val", newVal);
                         td.textContent = newVal;
                         showToast(`Celda '${colName}' actualizada en SQLite.`);
                     } catch (err) {
@@ -2090,6 +2171,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
 
         if (viewName === "relational" && relDiagram && state.contract) {
             relDiagram.render(state.contract);
+            relDiagramDirty = false;
             setTimeout(() => relDiagram.fitToViewport(), 30);
         }
         if (viewName === "explorer" && state.contract && state.contract.is_deployed) {
@@ -2721,12 +2803,13 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
             if (whereCol && (whereOp === "IS NULL" || whereOp === "IS NOT NULL")) {
                 lines.push(`WHERE ${whereCol} ${whereOp}`);
             } else if (whereCol && whereVal) {
+                const escapedSqlVal = whereVal.replace(/'/g, "''");
                 const formattedVal =
                     whereOp === "LIKE"
-                        ? `'%${whereVal}%'`
+                        ? `'%${escapedSqlVal}%'`
                         : /^-?\d+(\.\d+)?$/.test(whereVal)
                         ? whereVal
-                        : `'${whereVal}'`;
+                        : `'${escapedSqlVal}'`;
                 lines.push(`WHERE ${whereCol} ${whereOp} ${formattedVal}`);
             }
             if (groupCol) {
@@ -2832,12 +2915,26 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 return;
             }
 
+            const resolvePkMeta = (tblName) => {
+                const tObj = (state.contract.tables || []).find((t) => t.name === tblName);
+                const pkCol = tObj
+                    ? (tObj.columns || []).find((c) => c.is_pk) || (tObj.columns || [])[0]
+                    : null;
+                return {
+                    name: pkCol ? pkCol.name : "id",
+                    data_type: pkCol ? pkCol.data_type || "INTEGER" : "INTEGER",
+                    length: pkCol && pkCol.length ? pkCol.length : null,
+                };
+            };
+            const parentPk = resolvePkMeta(parentName);
+            const childPk = resolvePkMeta(childName);
+
             if (card === "N:M") {
                 const leftSing = parentName.replace(/es$/, "").replace(/s$/, "");
                 const rightSing = childName.replace(/es$/, "").replace(/s$/, "");
                 const assocName = `${leftSing}_${childName}`;
-                const leftFk = `${leftSing}_id`;
-                const rightFk = `${rightSing}_id`;
+                const leftFk = `${leftSing}_${parentPk.name}`;
+                const rightFk = `${rightSing}_${childPk.name}`;
 
                 if (!state.contract.tables.some((t) => t.name === assocName)) {
                     state.contract.tables.push({
@@ -2861,28 +2958,30 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                             },
                             {
                                 name: leftFk,
-                                data_type: "INTEGER",
+                                data_type: parentPk.data_type,
+                                length: parentPk.length,
                                 nullable: false,
                                 is_pk: false,
                                 is_fk: true,
                                 is_unique: false,
                                 auto_increment: false,
                                 fk_target_table: parentName,
-                                fk_target_column: "id",
-                                description: `Referencia a ${parentName}.id`,
+                                fk_target_column: parentPk.name,
+                                description: `Referencia a ${parentName}.${parentPk.name}`,
                                 tutor_explanation: `Clave foránea hacia '${parentName}'.`,
                             },
                             {
                                 name: rightFk,
-                                data_type: "INTEGER",
+                                data_type: childPk.data_type,
+                                length: childPk.length,
                                 nullable: false,
                                 is_pk: false,
                                 is_fk: true,
                                 is_unique: false,
                                 auto_increment: false,
                                 fk_target_table: childName,
-                                fk_target_column: "id",
-                                description: `Referencia a ${childName}.id`,
+                                fk_target_column: childPk.name,
+                                description: `Referencia a ${childName}.${childPk.name}`,
                                 tutor_explanation: `Clave foránea hacia '${childName}'.`,
                             },
                         ],
@@ -2896,7 +2995,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     source_table: assocName,
                     source_column: leftFk,
                     target_table: parentName,
-                    target_column: "id",
+                    target_column: parentPk.name,
                     cardinality: "N:M",
                     on_delete: onDel,
                     on_update: "CASCADE",
@@ -2908,7 +3007,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     source_table: assocName,
                     source_column: rightFk,
                     target_table: childName,
-                    target_column: "id",
+                    target_column: childPk.name,
                     cardinality: "N:M",
                     on_delete: onDel,
                     on_update: "CASCADE",
@@ -2916,20 +3015,21 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     tutor_explanation: `Vincula '${assocName}' con '${childName}' en la relación N:M.`,
                 });
             } else {
-                const fkName = `${parentName.replace(/s$/, "")}_id`;
+                const fkName = `${parentName.replace(/s$/, "")}_${parentPk.name}`;
                 const childTbl = state.contract.tables.find((t) => t.name === childName);
                 if (childTbl && !childTbl.columns.some((c) => c.name === fkName)) {
                     childTbl.columns.splice(1, 0, {
                         name: fkName,
-                        data_type: "INTEGER",
+                        data_type: parentPk.data_type,
+                        length: parentPk.length,
                         nullable: false,
                         is_pk: false,
                         is_fk: true,
                         is_unique: card === "1:1",
                         auto_increment: false,
                         fk_target_table: parentName,
-                        fk_target_column: "id",
-                        description: `Clave foránea hacia ${parentName}.id`,
+                        fk_target_column: parentPk.name,
+                        description: `Clave foránea hacia ${parentName}.${parentPk.name}`,
                         tutor_explanation: `Conecta cada fila de '${childName}' con '${parentName}'.`,
                     });
                 }
@@ -2939,7 +3039,7 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                     source_table: childName,
                     source_column: fkName,
                     target_table: parentName,
-                    target_column: "id",
+                    target_column: parentPk.name,
                     cardinality: card,
                     on_delete: onDel,
                     on_update: "CASCADE",
@@ -3213,6 +3313,13 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 confirmBtn.textContent =
                     state.lang === "en" ? "Delete Permanently" : "Eliminar Definitivamente";
             }
+            const subtitleEl = document.getElementById("confirm-del-subtitle");
+            if (subtitleEl) {
+                subtitleEl.textContent =
+                    state.lang === "en"
+                        ? "This action cannot be undone."
+                        : "Esta acción no se puede deshacer.";
+            }
         };
         document.getElementById("btn-cancel-del-modal").addEventListener("click", closeDel);
         document.getElementById("btn-confirm-del-modal").addEventListener("click", async () => {
@@ -3260,14 +3367,29 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
             });
         }
 
+        const webImportAnyInput = document.getElementById("web-import-any-input");
+        if (webImportAnyInput) {
+            webImportAnyInput.addEventListener("change", async (ev) => {
+                const file = ev.target.files && ev.target.files[0];
+                if (!file) return;
+                try {
+                    await importExternalFile(file);
+                } finally {
+                    webImportAnyInput.value = "";
+                }
+            });
+        }
+
         if (btnImportDb) {
             btnImportDb.addEventListener("click", async () => {
                 try {
                     const res = await apiFetch("/api/workspace/import-db", { method: "POST" });
+                    if (res.requires_web_upload && webImportAnyInput) {
+                        webImportAnyInput.click();
+                        return;
+                    }
                     if (res.imported && res.db_name) {
-                        state.databases = res.databases || state.databases;
-                        await loadDatabaseProject(res.db_name);
-                        showToast(`Base de datos '${res.db_name}.db' abierta e introspeccionada en el Lienzo ER.`);
+                        await applyImportedDatabaseResult(res);
                     }
                 } catch (err) {
                     showToast(err.message);
@@ -3312,14 +3434,9 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                             }`
                         );
                     } else if (res.web_download && res.content) {
-                        const blob = new Blob([res.content], { type: res.mime_type || "application/json;charset=utf-8" });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement("a");
-                        a.href = url;
-                        a.download = res.filename || `${state.contract.db_name}.chemysql`;
-                        a.click();
-                        URL.revokeObjectURL(url);
-                        showToast(`Proyecto portable descargado: ${a.download}`);
+                        const dlName = res.filename || `${state.contract.db_name}.chemysql`;
+                        triggerFileDownload(res.content, dlName, res.mime_type || "application/json;charset=utf-8");
+                        showToast(`Proyecto portable descargado: ${dlName}`);
                     }
                 } catch (err) {
                     showToast(err.message);
@@ -3390,6 +3507,204 @@ import { SchemaUndoManager } from "./modules/undo_manager.js";
                 }
             });
         }
+    }
+
+    async function applyImportedDatabaseResult(res) {
+        if (!res || !res.imported || !res.db_name) return;
+        state.databases = res.databases || state.databases;
+        if (res.schema_contract) {
+            state.activeDbName = res.db_name;
+            state.contract = res.schema_contract;
+            state.ddlPreviews = res.ddl_previews || state.ddlPreviews;
+            state.history = res.history || [];
+            state.selectedElement =
+                state.contract.tables && state.contract.tables[0]
+                    ? { type: "table", table: state.contract.tables[0].name, data: state.contract.tables[0] }
+                    : null;
+            if (relDiagram) relDiagram.lastDbKey = "";
+            undoManager.reset(state.contract);
+            syncAllViews();
+            erCanvas.fitToViewport();
+            if (state.contract.is_deployed && state.contract.tables && state.contract.tables.length > 0) {
+                state.explorer.activeTable = state.contract.tables[0].name;
+                state.explorer.page = 1;
+                await loadExplorerTableRows();
+            } else {
+                renderUndeployedExplorerNotice();
+            }
+        } else {
+            await loadDatabaseProject(res.db_name);
+        }
+
+        const scriptToLoad = res.starter_sql || res.active_sql_script || "";
+        if (scriptToLoad && typeof scriptToLoad === "string" && scriptToLoad.trim()) {
+            state.activeSqlFile = { filename: `${res.db_name}_consultas.sql`, path: null };
+            updateActiveSQLFilenameUI();
+            setSQLCodeValue(scriptToLoad);
+            await refreshLiveSQLDecomposition();
+        }
+
+        // Si se detectó un dialecto estándar, sincronizar el selector de dialecto DDL
+        if (res.detected_dialect && ["sqlite", "mysql", "postgresql", "sqlserver"].includes(res.detected_dialect)) {
+            state.activeDialect = res.detected_dialect;
+            const ddlSel = document.getElementById("ddl-dialect-select");
+            if (ddlSel) ddlSel.value = res.detected_dialect;
+            renderDDLPreview();
+        }
+
+        // Mostrar inmediatamente el esquema importado en el Lienzo ER (con Explorador y Editor SQL ya listos)
+        activateCenterView("canvas");
+        erCanvas.fitToViewport();
+
+        // Si hubo avisos durante la importación SQL, mostrarlos en el log de resultados SQL para diagnóstico
+        if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+            const metaEl = document.getElementById("sql-results-meta");
+            if (metaEl) {
+                metaEl.textContent = `Importación con ${res.warnings.length} aviso(s): ${res.warnings.slice(0, 3).join(" | ")}`;
+            }
+        }
+
+        const tCount = res.table_count ?? (state.contract?.tables?.length || 0);
+        const rCount = typeof res.total_rows === "number" ? ` · ${res.total_rows} filas` : "";
+        const dialectTag = res.detected_dialect ? ` (${String(res.detected_dialect).toUpperCase()})` : "";
+        const warnCount = Array.isArray(res.warnings) && res.warnings.length > 0 ? ` (${res.warnings.length} aviso(s))` : "";
+        showToast(`BD '${res.db_name}'${dialectTag} importada: ${tCount} tabla(s)${rCount}${warnCount}.`);
+    }
+
+    function arrayBufferToBase64(buffer) {
+        const bytes = new Uint8Array(buffer);
+        const chunkSize = 0x8000;
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+        }
+        return btoa(binary);
+    }
+
+    async function importExternalFile(file) {
+        if (!file) return;
+        const name = file.name || "importado.sql";
+        const ext = name.includes(".") ? name.slice(name.lastIndexOf(".")).toLowerCase() : "";
+        const sqliteHeader = "SQLite format 3\u0000";
+        const sqlExtensions = new Set([
+            ".sql", ".mysql", ".mariadb", ".pgsql", ".psql", ".postgres",
+            ".tsql", ".mssql", ".sqlserver", ".ora", ".oracle", ".plsql",
+            ".ddl", ".dml", ".dump", ".txt",
+        ]);
+        const sqliteExtensions = new Set([".db", ".sqlite", ".sqlite3", ".db3", ".s3db", ".sl3"]);
+
+        try {
+            // 1. Detección automática por cabecera binaria (SQLite, GZIP .sql.gz o ZIP .zip)
+            const headBuf = await file.slice(0, 16).arrayBuffer();
+            const headBytes = new Uint8Array(headBuf);
+            const headStr = String.fromCharCode.apply(null, headBytes);
+            const isSqliteMagic = headStr === sqliteHeader;
+            const isGzipMagic = headBytes.length >= 2 && headBytes[0] === 0x1f && headBytes[1] === 0x8b;
+            const isZipMagic = headBytes.length >= 4 && headBytes[0] === 0x50 && headBytes[1] === 0x4b && headBytes[2] === 0x03 && headBytes[3] === 0x04;
+
+            if (isSqliteMagic || isGzipMagic || isZipMagic || sqliteExtensions.has(ext) || ext === ".gz" || ext === ".zip") {
+                showToast(`Importando archivo '${name}'...`);
+                const buf = await file.arrayBuffer();
+                const b64 = arrayBufferToBase64(buf);
+                const res = await apiFetch("/api/workspace/import-binary-db", {
+                    method: "POST",
+                    body: JSON.stringify({ filename: name, content_base64: b64 }),
+                });
+                await applyImportedDatabaseResult(res);
+                return;
+            }
+
+            // 2. Proyecto portable ChemySQL (.chemysql / .json)
+            if (ext === ".chemysql" || ext === ".json") {
+                const text = await file.text();
+                const res = await apiFetch("/api/files/open-project", {
+                    method: "POST",
+                    body: JSON.stringify({ bundle_content: text }),
+                });
+                res.source_kind = "chemysql";
+                await applyImportedDatabaseResult(res);
+                return;
+            }
+
+            // 3. Cualquier archivo de texto o volcado SQL (.sql, .mysql, .pgsql, .tsql, .ora, .ddl, .dump, etc.)
+            const looksBinary = headBytes.some((b) => b === 0);
+            if (sqlExtensions.has(ext) || !looksBinary) {
+                showToast(`Importando volcado SQL '${name}'...`);
+                const text = await file.text();
+                const trimmed = text.trim();
+                if (trimmed.startsWith("{")) {
+                    try {
+                        const parsed = JSON.parse(trimmed);
+                        if (parsed && typeof parsed === "object" && (parsed.schema_contract || parsed.tables)) {
+                            const res = await apiFetch("/api/files/open-project", {
+                                method: "POST",
+                                body: JSON.stringify({ bundle_content: text }),
+                            });
+                            res.source_kind = "chemysql";
+                            await applyImportedDatabaseResult(res);
+                            return;
+                        }
+                    } catch (_ignored) {
+                        // Continuar como volcado SQL
+                    }
+                }
+                const res = await apiFetch("/api/workspace/import-sql", {
+                    method: "POST",
+                    body: JSON.stringify({ sql_content: text, filename: name }),
+                });
+                await applyImportedDatabaseResult(res);
+                return;
+            }
+
+            showToast(`El archivo binario '${name}' no es una base de datos SQLite ni un volcado SQL válido.`);
+        } catch (err) {
+            showToast(err.message || `Error al importar '${name}'.`);
+        }
+    }
+
+    function bindGlobalDragAndDrop() {
+        const overlay = document.getElementById("global-drop-overlay");
+        if (!overlay) return;
+        let dragDepth = 0;
+
+        const hasFiles = (e) => {
+            const types = e.dataTransfer && e.dataTransfer.types;
+            if (!types) return false;
+            return Array.from(types).includes("Files");
+        };
+
+        window.addEventListener("dragenter", (e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            dragDepth += 1;
+            overlay.classList.remove("hidden");
+        });
+
+        window.addEventListener("dragover", (e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        });
+
+        window.addEventListener("dragleave", (e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            dragDepth = Math.max(0, dragDepth - 1);
+            if (dragDepth === 0) {
+                overlay.classList.add("hidden");
+            }
+        });
+
+        window.addEventListener("drop", async (e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            dragDepth = 0;
+            overlay.classList.add("hidden");
+            const files = e.dataTransfer && e.dataTransfer.files;
+            if (files && files.length > 0) {
+                await importExternalFile(files[0]);
+            }
+        });
     }
 
     function bindResizablePanels() {

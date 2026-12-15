@@ -92,7 +92,9 @@ def find_available_port(host: str, preferred_port: int) -> int:
                 return port
             except OSError:
                 continue
-    return preferred_port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
 
 
 def wait_for_server(url: str, timeout_s: float = 8.0) -> bool:
@@ -122,7 +124,19 @@ def main() -> None:
         action="store_true",
         help="En modo --web, no abrir automáticamente el navegador",
     )
+    parser.add_argument(
+        "file",
+        nargs="?",
+        default=None,
+        help="Archivo opcional (.sql, .mysql, .db, .sqlite, .chemysql) para abrir al iniciar",
+    )
     args = parser.parse_args()
+
+    if args.file:
+        candidate = Path(args.file)
+        if candidate.exists() and candidate.is_file():
+            from backend.api import routes as api_routes_init
+            api_routes_init.STARTUP_FILE_PATH = str(candidate.resolve())
 
     port = find_available_port(args.host, args.port)
     url = f"http://{args.host}:{port}"

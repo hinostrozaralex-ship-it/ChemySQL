@@ -117,7 +117,12 @@ class RelationalDiagramController {
                     x: Math.round(this._dragState.origX + dx),
                     y: Math.round(this._dragState.origY + dy),
                 };
-                this._renderCurrent();
+                if (!this._dragRaf) {
+                    this._dragRaf = window.requestAnimationFrame(() => {
+                        this._dragRaf = null;
+                        this._renderCurrent();
+                    });
+                }
             } else if (this._dragState.type === "pan") {
                 this.panX = this._dragState.origPanX + rawDx;
                 this.panY = this._dragState.origPanY + rawDy;
@@ -171,9 +176,13 @@ class RelationalDiagramController {
         this.svg.addEventListener("mouseover", (e) => {
             const keyRow = e.target.closest("[data-key-ref]");
             if (!keyRow) return;
-            const refId = keyRow.getAttribute("data-key-ref");
-            this.svg.querySelectorAll(`[data-arc-id="${refId}"]`).forEach((el) => {
-                el.classList.add("rd-arc-highlight");
+            const rawRefs = keyRow.getAttribute("data-key-ref") || "";
+            const refIds = rawRefs.split("|").filter(Boolean);
+            const escCss = (v) => (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(v) : String(v).replace(/["\\]/g, "\\$&"));
+            refIds.forEach((refId) => {
+                this.svg.querySelectorAll(`[data-arc-id="${escCss(refId)}"]`).forEach((el) => {
+                    el.classList.add("rd-arc-highlight");
+                });
             });
         });
         this.svg.addEventListener("mouseout", (e) => {
@@ -200,7 +209,12 @@ class RelationalDiagramController {
 
     toggleWeakFkAttrs() {
         this.showWeakFkAttrs = !this.showWeakFkAttrs;
-        this.positions.chen = {};
+        // Preservar posiciones manuales de entidades y rombos; recalcular solo óvalos de atributos
+        if (this.positions && this.positions.chen) {
+            Object.keys(this.positions.chen).forEach((k) => {
+                if (k.startsWith("attr:")) delete this.positions.chen[k];
+            });
+        }
         this._syncLayoutToContract();
         this._renderCurrent();
         return this.showWeakFkAttrs;
@@ -893,15 +907,46 @@ class RelationalDiagramController {
             if (cr.isReflexive) {
                 const pL = posMap[`ent:${cr.left}`];
                 if (!pL) return;
-                const dTop = `M ${pL.x + 68} ${pL.y - 10} C ${pL.x + 115} ${pL.y - 70}, ${pRel.x - 45} ${pRel.y - 70}, ${pRel.x - 56} ${pRel.y - 4}`;
-                const dBot = `M ${pL.x + 68} ${pL.y + 10} C ${pL.x + 115} ${pL.y + 70}, ${pRel.x - 45} ${pRel.y + 70}, ${pRel.x + 4 - 60} ${pRel.y + 4}`;
+                const vx = pRel.x - pL.x;
+                const vy = pRel.y - pL.y;
+                const dist = Math.hypot(vx, vy) || 1;
+                const ux = vx / dist;
+                const uy = vy / dist;
+                const px = -uy;
+                const py = ux;
+                const spread = Math.max(46, Math.min(72, dist * 0.34));
+                const entOffset = 34;
+                const relOffset = 36;
+                const s1x = pL.x + ux * entOffset + px * 10;
+                const s1y = pL.y + uy * entOffset + py * 10;
+                const e1x = pRel.x - ux * relOffset + px * 6;
+                const e1y = pRel.y - uy * relOffset + py * 6;
+                const c1ax = pL.x + vx * 0.32 + px * spread;
+                const c1ay = pL.y + vy * 0.32 + py * spread;
+                const c1bx = pL.x + vx * 0.72 + px * spread;
+                const c1by = pL.y + vy * 0.72 + py * spread;
+
+                const s2x = pL.x + ux * entOffset - px * 10;
+                const s2y = pL.y + uy * entOffset - py * 10;
+                const e2x = pRel.x - ux * relOffset - px * 6;
+                const e2y = pRel.y - uy * relOffset - py * 6;
+                const c2ax = pL.x + vx * 0.32 - px * spread;
+                const c2ay = pL.y + vy * 0.32 - py * spread;
+                const c2bx = pL.x + vx * 0.72 - px * spread;
+                const c2by = pL.y + vy * 0.72 - py * spread;
+
+                const dTop = `M ${s1x.toFixed(1)} ${s1y.toFixed(1)} C ${c1ax.toFixed(1)} ${c1ay.toFixed(1)}, ${c1bx.toFixed(1)} ${c1by.toFixed(1)}, ${e1x.toFixed(1)} ${e1y.toFixed(1)}`;
+                const dBot = `M ${s2x.toFixed(1)} ${s2y.toFixed(1)} C ${c2ax.toFixed(1)} ${c2ay.toFixed(1)}, ${c2bx.toFixed(1)} ${c2by.toFixed(1)}, ${e2x.toFixed(1)} ${e2y.toFixed(1)}`;
                 linesSvg += `<path d="${dTop}" class="rd-rel-line" fill="none" />`;
                 linesSvg += `<path d="${dBot}" class="rd-rel-line" fill="none" />`;
                 const r1 = cr.leftRole || (this._isEn() ? "Role 1" : "Rol 1");
                 const r2 = cr.rightRole || (this._isEn() ? "Role 2" : "Rol 2");
-                linesSvg += `<text x="${(pL.x + pRel.x) / 2}" y="${pL.y - 54}" class="rd-card-label" text-anchor="middle">${this._esc(cr.leftCard)} · ${this._esc(r1)}</text>`;
-                linesSvg += `<text x="${(pL.x + pRel.x) / 2}" y="${pL.y + 66}" class="rd-card-label" text-anchor="middle">${this._esc(cr.rightCard)} · ${this._esc(r2)}</text>`;
-                relBlockedAngles.push(Math.PI);
+                const midX = (pL.x + pRel.x) / 2;
+                const midY = (pL.y + pRel.y) / 2;
+                const lblOff = spread * 0.92 + 10;
+                linesSvg += `<text x="${(midX + px * lblOff).toFixed(1)}" y="${(midY + py * lblOff).toFixed(1)}" class="rd-card-label" text-anchor="middle">${this._esc(cr.leftCard)} · ${this._esc(r1)}</text>`;
+                linesSvg += `<text x="${(midX - px * lblOff).toFixed(1)}" y="${(midY - py * lblOff).toFixed(1)}" class="rd-card-label" text-anchor="middle">${this._esc(cr.rightCard)} · ${this._esc(r2)}</text>`;
+                relBlockedAngles.push(Math.atan2(pL.y - pRel.y, pL.x - pRel.x));
             } else {
                 cr.participants.forEach((pt) => {
                     const pEnt = posMap[`ent:${pt.table}`];
@@ -1057,11 +1102,13 @@ class RelationalDiagramController {
         });
 
         const colRelMap = {};
+        const addColRel = (key, relId) => {
+            if (!colRelMap[key]) colRelMap[key] = new Set();
+            colRelMap[key].add(relId);
+        };
         relations.forEach((rel) => {
-            const kSrc = `${rel.source_table}.${rel.source_column}`;
-            const kTgt = `${rel.target_table}.${rel.target_column}`;
-            colRelMap[kSrc] = rel.id;
-            if (!colRelMap[kTgt]) colRelMap[kTgt] = rel.id;
+            addColRel(`${rel.source_table}.${rel.source_column}`, rel.id);
+            addColRel(`${rel.target_table}.${rel.target_column}`, rel.id);
         });
 
         let tablesSvg = "";
@@ -1081,7 +1128,8 @@ class RelationalDiagramController {
                 if (col.is_unique && !col.is_pk) flags.push("uk");
                 if (col.computed_expression) flags.push("fx");
                 const flagsText = flags.join(",");
-                const refId = colRelMap[`${tbl.name}.${col.name}`] || "";
+                const refSet = colRelMap[`${tbl.name}.${col.name}`];
+                const refId = refSet ? Array.from(refSet).join("|") : "";
                 const rowClass = col.is_pk ? "rd-trow-pk" : col.is_fk ? "rd-trow-fk" : "";
                 const shortType = showPhys ? this._formatShortType(col) : "";
 
@@ -1250,6 +1298,28 @@ class RelationalDiagramController {
             addPt(parseFloat(el.getAttribute("x1") || "0"), parseFloat(el.getAttribute("y1") || "0"));
             addPt(parseFloat(el.getAttribute("x2") || "0"), parseFloat(el.getAttribute("y2") || "0"));
         });
+        root.querySelectorAll("circle").forEach((el) => {
+            const cx = parseFloat(el.getAttribute("cx") || "0");
+            const cy = parseFloat(el.getAttribute("cy") || "0");
+            const r = parseFloat(el.getAttribute("r") || "0");
+            addPt(cx - r, cy - r);
+            addPt(cx + r, cy + r);
+        });
+        root.querySelectorAll("path").forEach((el) => {
+            const nums = (el.getAttribute("d") || "").match(/-?\d+(?:\.\d+)?/g);
+            if (nums) {
+                for (let idx = 0; idx + 1 < nums.length; idx += 2) {
+                    addPt(parseFloat(nums[idx]), parseFloat(nums[idx + 1]));
+                }
+            }
+        });
+        root.querySelectorAll("text").forEach((el) => {
+            const x = parseFloat(el.getAttribute("x") || "0");
+            const y = parseFloat(el.getAttribute("y") || "0");
+            const estW = Math.max(24, (el.textContent || "").length * 6.5);
+            addPt(x - estW / 2, y - 14);
+            addPt(x + estW / 2, y + 6);
+        });
         if (!Number.isFinite(minX)) {
             return { x: 0, y: 0, width: 900, height: 600 };
         }
@@ -1417,6 +1487,9 @@ class RelationalDiagramController {
         const prevContract = this.contract;
         const prevSubmode = this.submode;
         const prevInner = this.svg.innerHTML;
+        const prevPositions = JSON.parse(JSON.stringify(this.positions || { chen: {}, tables: {} }));
+        const prevCustomVerbs = { ...(this.customVerbs || {}) };
+        const prevLastDbKey = this.lastDbKey;
         try {
             this.submode = "chen";
             this.render(targetContract);
@@ -1452,9 +1525,13 @@ class RelationalDiagramController {
         } finally {
             this.contract = prevContract;
             this.submode = prevSubmode;
+            this.positions = prevPositions;
+            this.customVerbs = prevCustomVerbs;
+            this.lastDbKey = prevLastDbKey;
             if (prevSubmode !== "chen" && prevInner) {
                 this.svg.innerHTML = prevInner;
             }
+            this._updateLegend();
         }
     }
 

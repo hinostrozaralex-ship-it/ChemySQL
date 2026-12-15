@@ -58,41 +58,79 @@ def quote_identifier(name: str, dialect: str = "sqlite", always: bool = True) ->
 
 
 def split_sql_statements(sql: str) -> List[str]:
-    """Divide un script SQL multi-sentencia por ';' respetando cadenas entrecomilladas y comentarios."""
+    """Divide un script SQL multi-sentencia por ';' respetando cadenas, identificadores entrecomillados, comentarios y bloques BEGIN...END."""
     statements: List[str] = []
     buf: List[str] = []
     in_single = False
     in_double = False
+    in_backtick = False
+    in_bracket = False
+    begin_depth = 0
     i = 0
     n = len(sql)
     while i < n:
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
-        if not in_single and not in_double and ch == "-" and nxt == "-":
+        in_quote = in_single or in_double or in_backtick or in_bracket
+        if not in_quote and ch == "-" and nxt == "-":
             while i < n and sql[i] != "\n":
                 i += 1
             continue
-        if not in_single and not in_double and ch == "/" and nxt == "*":
+        if not in_quote and ch == "/" and nxt == "*":
             i += 2
             while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
                 i += 1
             i += 2
+            buf.append(" ")
             continue
-        if ch == "'" and not in_double:
+        if ch == "'" and not (in_double or in_backtick or in_bracket):
             if in_single and nxt == "'":
                 buf.append("''")
                 i += 2
                 continue
             in_single = not in_single
             buf.append(ch)
-        elif ch == '"' and not in_single:
+        elif ch == '"' and not (in_single or in_backtick or in_bracket):
             if in_double and nxt == '"':
                 buf.append('""')
                 i += 2
                 continue
             in_double = not in_double
             buf.append(ch)
-        elif ch == ";" and not in_single and not in_double:
+        elif ch == "`" and not (in_single or in_double or in_bracket):
+            if in_backtick and nxt == "`":
+                buf.append("``")
+                i += 2
+                continue
+            in_backtick = not in_backtick
+            buf.append(ch)
+        elif ch == "[" and not in_quote:
+            in_bracket = True
+            buf.append(ch)
+        elif ch == "]" and in_bracket:
+            if nxt == "]":
+                buf.append("]]")
+                i += 2
+                continue
+            in_bracket = False
+            buf.append(ch)
+        elif not in_quote and ch.isalpha() and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
+            j = i
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            word = sql[i:j]
+            uword = word.upper()
+            if uword == "BEGIN":
+                # Contar BEGIN solo si forma parte de un bloque compuesto (ej. CREATE TRIGGER ... BEGIN ... END)
+                prefix_upper = "".join(buf).upper()
+                if "TRIGGER" in prefix_upper or begin_depth > 0:
+                    begin_depth += 1
+            elif uword == "END" and begin_depth > 0:
+                begin_depth -= 1
+            buf.append(word)
+            i = j
+            continue
+        elif ch == ";" and not in_quote and begin_depth == 0:
             stmt = "".join(buf).strip()
             if stmt:
                 statements.append(stmt)
@@ -153,8 +191,35 @@ def extract_table_column_constraints(
         if not body:
             continue
 
-        for line in body.splitlines():
-            m_col = re.match(r"^\s*[`\"'\[]?([a-zA-Z_][a-zA-Z0-9_]*)[`\"'\]]?\s+(.*)$", line)
+        # Dividir por comas de nivel superior (fuera de paréntesis y comillas) para soportar CREATE TABLE de una línea o multilínea
+        col_entries: List[str] = []
+        cur_buf: List[str] = []
+        depth = 0
+        in_sq = False
+        in_dq = False
+        for idx_c, ch in enumerate(body):
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif not in_sq and not in_dq:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                elif ch == "," and depth == 0:
+                    entry = "".join(cur_buf).strip()
+                    if entry:
+                        col_entries.append(entry)
+                    cur_buf = []
+                    continue
+            cur_buf.append(ch)
+        last_entry = "".join(cur_buf).strip()
+        if last_entry:
+            col_entries.append(last_entry)
+
+        for line in col_entries:
+            m_col = re.match(r"^\s*[`\"'\[]?([a-zA-Z_][a-zA-Z0-9_]*)[`\"'\]]?\s+(.*)$", line, flags=re.DOTALL)
             if not m_col:
                 continue
             col_k = m_col.group(1).lower()
@@ -393,20 +458,44 @@ class SQLTranspiler:
 
     def _resolve_collation(self, collation: Optional[str], dialect: str) -> str:
         raw = (collation or "").strip()
+        is_safe_ident = bool(re.match(r"^[a-zA-Z0-9_]+$", raw))
         upper = raw.upper()
         if dialect == "mysql":
-            if "UTF8MB4" in upper:
+            if "UTF8MB4" in upper and is_safe_ident:
                 return raw
             if "AI" in upper and "CI" in upper:
                 return "utf8mb4_0900_ai_ci"
             return "utf8mb4_spanish_ci"
         if dialect == "sqlserver":
-            if "MODERN_SPANISH" in upper:
+            if "MODERN_SPANISH" in upper and is_safe_ident:
                 return raw
             if not raw or "AI" in upper:
                 return "Modern_Spanish_CI_AI"
             return "Modern_Spanish_CI_AS"
-        return raw or "NOCASE"
+        return raw if is_safe_ident else "NOCASE"
+
+    @staticmethod
+    def _sanitize_sql_expr(expr: str) -> str:
+        """Elimina punto y coma fuera de cadenas para prevenir inyección de sentencias múltiples en CHECK/DEFAULT/GENERATED."""
+        out: List[str] = []
+        in_sq = False
+        i = 0
+        n = len(expr)
+        while i < n:
+            ch = expr[i]
+            if ch == "'":
+                if in_sq and i + 1 < n and expr[i + 1] == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                in_sq = not in_sq
+                out.append(ch)
+            elif ch == ";" and not in_sq:
+                break
+            else:
+                out.append(ch)
+            i += 1
+        return "".join(out).strip()
 
     def _get_table_pk_columns(self, table: TableModel) -> List[str]:
         if table.primary_key:
@@ -441,7 +530,8 @@ class SQLTranspiler:
 
         if is_composite_pk:
             pk_list = ", ".join(quote_identifier(p, dialect, always=False) for p in pk_cols)
-            constraints.append(f"    CONSTRAINT PK_{table.name} PRIMARY KEY ({pk_list})")
+            pk_cname = quote_identifier(f"PK_{table.name}", dialect, always=False)
+            constraints.append(f"    CONSTRAINT {pk_cname} PRIMARY KEY ({pk_list})")
 
         for col in table.columns:
             if col.is_fk and col.fk_target_table:
@@ -452,6 +542,7 @@ class SQLTranspiler:
                 col_q = quote_identifier(col.name, dialect, always=False)
                 tgt_tbl_q = quote_identifier(col.fk_target_table, dialect, always=False)
                 tgt_col_q = quote_identifier(target_col, dialect, always=False)
+                fk_cname = quote_identifier(f"FK_{table.name}_{col.name}", dialect, always=False)
                 if dialect == "sqlserver":
                     mssql_del = "NO ACTION" if on_del == "RESTRICT" else on_del
                     mssql_upd = "NO ACTION" if on_upd == "RESTRICT" else on_upd
@@ -463,13 +554,13 @@ class SQLTranspiler:
                             mssql_del = "NO ACTION"
                             mssql_upd = "NO ACTION"
                     constraints.append(
-                        f"    CONSTRAINT FK_{table.name}_{col.name} FOREIGN KEY ({col_q}) "
+                        f"    CONSTRAINT {fk_cname} FOREIGN KEY ({col_q}) "
                         f"REFERENCES {tgt_tbl_q}({tgt_col_q}) "
                         f"ON DELETE {mssql_del} ON UPDATE {mssql_upd}"
                     )
                 else:
                     constraints.append(
-                        f"    CONSTRAINT FK_{table.name}_{col.name} FOREIGN KEY ({col_q}) "
+                        f"    CONSTRAINT {fk_cname} FOREIGN KEY ({col_q}) "
                         f"REFERENCES {tgt_tbl_q}({tgt_col_q}) "
                         f"ON DELETE {on_del} ON UPDATE {on_upd}"
                     )
@@ -510,7 +601,7 @@ class SQLTranspiler:
         col_q = quote_identifier(col.name, dialect, always=False)
         # 1. Columna calculada / generada (GENERATED ALWAYS AS)
         if col.computed_expression:
-            expr = col.computed_expression.strip()
+            expr = self._sanitize_sql_expr(col.computed_expression)
             sql_type = self._map_type_for_dialect(col.data_type, col.length, dialect)
             if dialect == "sqlserver":
                 persisted = " PERSISTED" if col.computed_storage == "STORED" else ""
@@ -555,6 +646,12 @@ class SQLTranspiler:
         if col.default_value is not None and str(col.default_value).strip() != "":
             def_val = str(col.default_value).strip()
             upper_def = def_val.upper()
+            is_paren_expr = (
+                def_val.startswith("(")
+                and def_val.endswith(")")
+                and _extract_balanced_parens(def_val, 0) is not None
+                and ";" not in def_val
+            )
             is_sql_func = upper_def in (
                 "CURRENT_TIMESTAMP",
                 "CURRENT_DATE",
@@ -564,7 +661,7 @@ class SQLTranspiler:
                 "TRUE",
                 "FALSE",
                 "NULL",
-            ) or (def_val.startswith("(") and def_val.endswith(")"))
+            ) or is_paren_expr
             if is_sql_func or re.match(r"^-?\d+(\.\d+)?$", def_val):
                 if col.data_type.upper() == "BOOLEAN":
                     if dialect == "postgresql":
@@ -584,10 +681,11 @@ class SQLTranspiler:
                     parts.append(f"DEFAULT '{clean_str}'")
 
         if col.check_constraint:
-            chk = col.check_constraint.strip()
+            chk = self._sanitize_sql_expr(col.check_constraint)
             if chk.startswith("(") and chk.endswith(")"):
                 chk = chk[1:-1].strip()
-            parts.append(f"CHECK ({chk})")
+            if chk:
+                parts.append(f"CHECK ({chk})")
 
         return " ".join(parts)
 
@@ -988,8 +1086,8 @@ class SQLTranspiler:
             stmt = re.sub(r"\bINT\s+IDENTITY\s*\(\s*\d+\s*,\s*\d+\s*\)\s+PRIMARY\s+KEY\b", "INTEGER PRIMARY KEY AUTOINCREMENT", stmt, flags=re.IGNORECASE)
             stmt = re.sub(r"\b(?:INT|INTEGER)\s+AUTO_INCREMENT\s+PRIMARY\s+KEY\b", "INTEGER PRIMARY KEY AUTOINCREMENT", stmt, flags=re.IGNORECASE)
             stmt = re.sub(r"\bSERIAL\s+PRIMARY\s+KEY\b", "INTEGER PRIMARY KEY AUTOINCREMENT", stmt, flags=re.IGNORECASE)
-            # SQL Server computed column: col AS (expr) [PERSISTED] -> col DECIMAL(10,2) GENERATED ALWAYS AS (expr) VIRTUAL/STORED
-            if "GENERATED ALWAYS AS" not in stmt.upper():
+            # SQL Server computed column: solo dentro de CREATE TABLE (evitar corromper CREATE VIEW ... AS)
+            if re.match(r"^\s*CREATE\s+TABLE\b", stmt, flags=re.IGNORECASE) and "GENERATED ALWAYS AS" not in stmt.upper():
                 stmt = re.sub(
                     r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(([^)]+)\)\s+PERSISTED\b",
                     r"\1 DECIMAL(10,2) GENERATED ALWAYS AS (\2) STORED",
@@ -1025,6 +1123,13 @@ class SQLTranspiler:
 
         conn = sqlite3.connect(":memory:")
         try:
+            blocked_acts = {
+                getattr(sqlite3, "SQLITE_ATTACH", 24),
+                getattr(sqlite3, "SQLITE_DETACH", 25),
+            }
+            conn.set_authorizer(
+                lambda act, a1, a2, dbn, trg: sqlite3.SQLITE_DENY if act in blocked_acts else sqlite3.SQLITE_OK
+            )
             conn.execute("PRAGMA foreign_keys = OFF;")
             cur = conn.cursor()
             for stmt in cleaned_stmts:
@@ -1160,6 +1265,10 @@ class SQLTranspiler:
 
                 pk_pairs.sort(key=lambda x: x[0])
                 pk_list = [name for _, name in pk_pairs]
+                if len(pk_list) > 1:
+                    for col_m in cols:
+                        if col_m.is_pk:
+                            col_m.auto_increment = False
                 pos_x, pos_y = (
                     (old_tbl.position_x, old_tbl.position_y)
                     if old_tbl

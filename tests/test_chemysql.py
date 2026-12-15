@@ -888,6 +888,278 @@ class TestAPISecurity(unittest.TestCase):
         self.assertEqual(rel_inscribe.target_cardinality, "(0,N)")
         self.assertEqual(rel_inscribe.source_cardinality, "(1,1)")
 
+    def test_import_mariadb_xampp_phpmyadmin_sql_dump(self) -> None:
+        xampp_dump = """-- phpMyAdmin SQL Dump
+-- version 5.2.1
+SET SQL_MODE = "NO_AUTO_VALUE_ON_ZERO";
+START TRANSACTION;
+SET time_zone = "+00:00";
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+CREATE DATABASE IF NOT EXISTS `tienda_clase` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+USE `tienda_clase`;
+
+CREATE TABLE `categorias` (
+  `id` int(11) UNSIGNED NOT NULL,
+  `nombre` varchar(80) COLLATE utf8mb4_spanish_ci NOT NULL,
+  `estado` enum('activa','oculta') NOT NULL DEFAULT 'activa'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_spanish_ci;
+
+INSERT INTO `categorias` (`id`, `nombre`, `estado`) VALUES
+(1, 'Informática', 'activa'),
+(2, 'Accesorios O\\'Reilly', 'activa');
+
+CREATE TABLE `productos` (
+  `id` int(11) UNSIGNED NOT NULL,
+  `categoria_id` int(11) UNSIGNED NOT NULL,
+  `nombre` varchar(120) NOT NULL,
+  `precio` decimal(10,2) UNSIGNED NOT NULL DEFAULT 0.00,
+  KEY `idx_prod_cat` (`categoria_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT INTO `productos` (`id`, `categoria_id`, `nombre`, `precio`) VALUES
+(10, 1, 'Portátil Pro', 999.50),
+(11, 2, 'Ratón Óptico', 24.90);
+
+ALTER TABLE `categorias`
+  ADD PRIMARY KEY (`id`),
+  ADD UNIQUE KEY `uq_cat_nombre` (`nombre`);
+
+ALTER TABLE `productos`
+  ADD PRIMARY KEY (`id`),
+  ADD KEY `idx_prod_nombre` (`nombre`);
+
+ALTER TABLE `categorias`
+  MODIFY `id` int(11) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=3;
+
+ALTER TABLE `productos`
+  MODIFY `id` int(11) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=12;
+
+ALTER TABLE `productos`
+  ADD CONSTRAINT `fk_prod_cat` FOREIGN KEY (`categoria_id`) REFERENCES `categorias` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE;
+
+COMMIT;
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DatabaseEngine(Path(tmp))
+            res = eng.import_sql_dump(xampp_dump, filename="tienda_clase.sql")
+            self.assertTrue(res["imported"])
+            self.assertEqual(res["db_name"], "tienda_clase")
+            self.assertEqual(res["total_rows"], 4)
+
+            contract = MasterSchemaContract.model_validate(res["schema_contract"])
+            by_name = {t.name: t for t in contract.tables}
+            self.assertEqual(set(by_name.keys()), {"categorias", "productos"})
+            self.assertEqual(by_name["categorias"].primary_key, ["id"])
+            self.assertEqual(by_name["productos"].primary_key, ["id"])
+            # FK reconstruida desde el ALTER TABLE de phpMyAdmin
+            self.assertEqual(len(contract.relations), 1)
+            self.assertEqual(contract.relations[0].source_table, "productos")
+            self.assertEqual(contract.relations[0].target_table, "categorias")
+            # Consulta SELECT real sobre los datos importados (incluyendo comilla escapada \' -> '')
+            q = eng.execute_query(
+                "tienda_clase",
+                "SELECT p.nombre AS prod, c.nombre AS cat FROM productos p JOIN categorias c ON p.categoria_id = c.id ORDER BY p.id;",
+            )
+            self.assertEqual(len(q["rows"]), 2)
+            self.assertEqual(q["rows"][1]["cat"], "Accesorios O'Reilly")
+
+    def test_import_postgresql_and_sqlserver_sql_dumps(self) -> None:
+        pg_dump = """-- PostgreSQL database dump
+SET statement_timeout = 0;
+SELECT pg_catalog.set_config('search_path', '', false);
+CREATE TABLE public.autores (
+    id SERIAL PRIMARY KEY,
+    nombre VARCHAR(100) NOT NULL,
+    meta JSONB
+);
+CREATE TABLE public.libros (
+    id BIGSERIAL PRIMARY KEY,
+    autor_id INTEGER NOT NULL REFERENCES public.autores(id) ON DELETE CASCADE,
+    titulo VARCHAR(150) NOT NULL
+);
+INSERT INTO public.autores (id, nombre, meta) VALUES (1, 'Cervantes', '{"pais":"ES"}');
+INSERT INTO public.libros (id, autor_id, titulo) VALUES (1, 1, 'Don Quijote');
+"""
+        mssql_dump = """CREATE TABLE dbo.departamentos (
+    id INT IDENTITY(1,1) PRIMARY KEY,
+    nombre NVARCHAR(100) NOT NULL,
+    notas NVARCHAR(MAX)
+);
+GO
+INSERT INTO dbo.departamentos (nombre, notas) VALUES ('Ingeniería', 'Edificio A');
+GO
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DatabaseEngine(Path(tmp))
+            res_pg = eng.import_sql_dump(pg_dump, filename="biblioteca_pg.sql")
+            self.assertTrue(res_pg["imported"])
+            self.assertEqual(res_pg["db_name"], "biblioteca_pg")
+            self.assertEqual(res_pg["total_rows"], 2)
+            self.assertEqual(len(res_pg["schema_contract"]["relations"]), 1)
+
+            res_ms = eng.import_sql_dump(mssql_dump, filename="empresa_mssql.sql")
+            self.assertTrue(res_ms["imported"])
+            self.assertEqual(res_ms["db_name"], "empresa_mssql")
+            self.assertEqual(res_ms["total_rows"], 1)
+
+    def test_security_hardening_and_regression_fixes(self) -> None:
+        from backend.core.nlp_parser import to_singular
+        from backend.core.sql_transpiler import split_sql_statements
+
+        # 1. Proteger carpeta reservada 'backups' y bloquear ATTACH DATABASE
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DatabaseEngine(Path(tmp))
+            with self.assertRaises(ValueError):
+                eng.delete_database("backups")
+
+            eng.execute_query("sec_test", "CREATE TABLE items (id INTEGER PRIMARY KEY, nombre TEXT);", confirmed_dangerous=True)
+            with self.assertRaises(Exception):
+                eng.execute_query("sec_test", "ATTACH DATABASE ':memory:' AS ext;", confirmed_dangerous=True)
+
+            # 2. Escudo Anti-Desastres: bypasses de WHERE en cadenas, subconsultas, 2=2, UPDATE OR IGNORE, DROP VIEW
+            aud = eng.auditor
+            self.assertTrue(aud.inspect_sql_safety("UPDATE items SET nombre = 'hola WHERE 1=0'")["is_dangerous"])
+            self.assertTrue(aud.inspect_sql_safety("UPDATE items SET nombre = (SELECT 'a' WHERE 1=1)")["is_dangerous"])
+            self.assertTrue(aud.inspect_sql_safety("DELETE FROM items WHERE 2 = 2")["is_dangerous"])
+            s_upd = aud.inspect_sql_safety("UPDATE OR IGNORE items SET nombre = 'x'")
+            self.assertTrue(s_upd["is_dangerous"])
+            self.assertEqual(s_upd["target_table"], "items")
+            s_view = aud.inspect_sql_safety("DROP VIEW IF EXISTS v_resumen")
+            self.assertTrue(s_view["is_dangerous"])
+            self.assertEqual(s_view["statement_type"], "DROP_VIEW")
+            self.assertEqual(s_view["target_table"], "v_resumen")
+
+            # 3. Recomendador de índices detecta operadores =, >=, <=
+            recs = aud.analyze_query_plan(
+                "SELECT * FROM items WHERE nombre = 'abc'",
+                [{"id": 1, "parent": 0, "detail": "SCAN items"}],
+            )
+            self.assertTrue(any(r.get("column") == "nombre" for r in recs))
+
+        # 4. split_sql_statements con triggers BEGIN...END, comentarios de bloque y backticks
+        stmts = split_sql_statements(
+            "SELECT/*c*/1; CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES(1); END; SELECT `a;b` FROM t;"
+        )
+        self.assertEqual(len(stmts), 3)
+        self.assertIn("SELECT 1", stmts[0])
+        self.assertIn("END", stmts[1])
+
+        # 5. to_singular no corrompe palabras en -dres/-lles/-bres
+        self.assertEqual(to_singular("padres"), "padre")
+        self.assertEqual(to_singular("calles"), "calle")
+        self.assertEqual(to_singular("nombres"), "nombre")
+        self.assertEqual(to_singular("detalles"), "detalle")
+        self.assertEqual(to_singular("profesores"), "profesor")
+        self.assertEqual(to_singular("ciudades"), "ciudad")
+
+    def test_universal_import_oracle_pg_copy_mssql_brackets_and_autodetect(self) -> None:
+        from backend.api import routes as api_routes
+
+        oracle_dump = """PROMPT Creando esquema Oracle
+CREATE TABLE CLIENTES (
+    ID NUMBER(10) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    NOMBRE VARCHAR2(100 CHAR) NOT NULL,
+    SALDO NUMBER(10,2) DEFAULT 0,
+    NOTAS CLOB,
+    CREADO DATE DEFAULT SYSDATE
+);
+/
+INSERT INTO CLIENTES (ID, NOMBRE, SALDO, NOTAS) VALUES (1, 'Ana Pérez', 125.50, 'VIP');
+/
+"""
+        pg_copy_dump = """-- PostgreSQL pg_dump with COPY FROM stdin
+CREATE TABLE public.cursos (
+    id integer NOT NULL,
+    titulo character varying(120) DEFAULT 'General'::character varying NOT NULL,
+    creado timestamp without time zone DEFAULT now(),
+    CONSTRAINT pk_cursos PRIMARY KEY (id)
+);
+COPY public.cursos (id, titulo, creado) FROM stdin;
+1	Bases de Datos	2026-01-10 10:00:00
+2	Redes	\\N
+\\.
+"""
+        mssql_bracket_dump = """SET ANSI_NULLS ON
+GO
+CREATE TABLE [dbo].[clientes] (
+    [id] INT IDENTITY(1,1) NOT NULL,
+    [nombre] NVARCHAR(80) NOT NULL,
+    CONSTRAINT [PK_clientes] PRIMARY KEY CLUSTERED ([id])
+);
+GO
+CREATE TABLE [dbo].[pedidos] (
+    [id] INT IDENTITY(1,1) NOT NULL,
+    [cliente_id] INT NOT NULL,
+    [total] MONEY NOT NULL DEFAULT 0,
+    CONSTRAINT [PK_pedidos] PRIMARY KEY CLUSTERED ([id])
+);
+GO
+ALTER TABLE [dbo].[pedidos] WITH CHECK ADD CONSTRAINT [FK_pedidos_clientes] FOREIGN KEY ([cliente_id]) REFERENCES [dbo].[clientes] ([id]);
+GO
+INSERT INTO [dbo].[clientes] ([nombre]) VALUES (N'Carlos Gómez');
+INSERT INTO [dbo].[pedidos] ([cliente_id], [total]) VALUES (1, 49.95);
+GO
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = DatabaseEngine(Path(tmp))
+            res_ora = eng.import_sql_dump(oracle_dump, filename="erp_oracle.ora")
+            self.assertTrue(res_ora["imported"])
+            self.assertEqual(res_ora["detected_dialect"], "oracle")
+            self.assertEqual(res_ora["total_rows"], 1)
+
+            res_pg = eng.import_sql_dump(pg_copy_dump, filename="academia.pgsql")
+            self.assertTrue(res_pg["imported"])
+            self.assertEqual(res_pg["detected_dialect"], "postgresql")
+            self.assertEqual(res_pg["total_rows"], 2)
+            q_pg = eng.execute_query("academia", "SELECT id, titulo, creado FROM cursos ORDER BY id;")
+            self.assertEqual(q_pg["rows"][0]["titulo"], "Bases de Datos")
+            self.assertIsNone(q_pg["rows"][1]["creado"])
+
+            res_ms = eng.import_sql_dump(mssql_bracket_dump, filename="ventas.tsql")
+            self.assertTrue(res_ms["imported"])
+            self.assertEqual(res_ms["detected_dialect"], "sqlserver")
+            self.assertEqual(res_ms["total_rows"], 2)
+            self.assertEqual(len(res_ms["schema_contract"]["relations"]), 1)
+
+            # Verificar autodetección en _import_any_local_file para cualquier extensión (.dump, .sql.gz, .zip)
+            import gzip
+            import zipfile
+
+            prev_ws = api_routes.engine.workspaces_dir
+            try:
+                api_routes.engine.workspaces_dir = Path(tmp)
+                api_routes.engine._db_list_cache.clear()
+
+                dump_file = Path(tmp) / "respaldo_custom.dump"
+                dump_file.write_text(oracle_dump, encoding="utf-8")
+                res_auto = api_routes._import_any_local_file(dump_file)
+                self.assertTrue(res_auto["imported"])
+                self.assertEqual(res_auto["source_kind"], "sql")
+
+                gz_file = Path(tmp) / "backup_pg.pgsql.gz"
+                gz_file.write_bytes(gzip.compress(pg_copy_dump.encode("utf-8")))
+                res_gz = api_routes._import_any_local_file(gz_file)
+                self.assertTrue(res_gz["imported"])
+                self.assertEqual(res_gz["detected_dialect"], "postgresql")
+                self.assertEqual(res_gz["total_rows"], 2)
+
+                zip_file = Path(tmp) / "paquete_mssql.zip"
+                with zipfile.ZipFile(zip_file, "w") as zf:
+                    zf.writestr("esquema_ventas.tsql", mssql_bracket_dump)
+                res_zip = api_routes._import_any_local_file(zip_file)
+                self.assertTrue(res_zip["imported"])
+                self.assertEqual(res_zip["detected_dialect"], "sqlserver")
+                self.assertEqual(res_zip["total_rows"], 2)
+
+                # Verificar caché por mtime de list_databases()
+                first_list = api_routes.engine.list_databases()
+                second_list = api_routes.engine.list_databases()
+                self.assertEqual(len(first_list), len(second_list))
+                self.assertGreaterEqual(len(api_routes.engine._db_list_cache), 1)
+            finally:
+                api_routes.engine.workspaces_dir = prev_ws
+                api_routes.engine._db_list_cache.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

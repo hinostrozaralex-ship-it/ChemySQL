@@ -99,6 +99,8 @@ def to_singular(word: str) -> str:
         return w[:-6] + "sion"
     if w.endswith("ces"):
         return w[:-3] + "z"
+    if w.endswith(("dres", "bres", "lles", "gres", "tres", "pres", "fres", "cres")):
+        return w[:-1]
     if w.endswith("res") or w.endswith("les") or w.endswith("nes") or w.endswith("des"):
         return w[:-2]
     if w.endswith("s") and len(w) > 3:

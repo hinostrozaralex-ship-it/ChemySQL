@@ -28,6 +28,12 @@ class TutorEngine:
             return {"is_select": False, "steps": [], "join_visualizer": None}
 
         upper = single_line.upper()
+        # Si comienza por CTE (WITH ... SELECT), extraer la sentencia principal para el desglose lógico
+        if upper.startswith("WITH "):
+            m_sel = re.search(r"\)\s*(SELECT\b[\s\S]*)$", single_line, flags=re.IGNORECASE)
+            if m_sel:
+                single_line = m_sel.group(1).strip()
+                upper = single_line.upper()
         if not upper.startswith("SELECT"):
             first_word = upper.split()[0]
             return {
