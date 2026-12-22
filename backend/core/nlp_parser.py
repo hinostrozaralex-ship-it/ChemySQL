@@ -26,10 +26,20 @@ def strip_accents(text: str) -> str:
     )
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
 def to_snake_case(text: str) -> str:
     clean = strip_accents(text.lower().strip())
     clean = re.sub(r"[^a-z0-9]+", "_", clean)
-    return re.sub(r"_+", "_", clean).strip("_")
+    clean = re.sub(r"_+", "_", clean).strip("_")
+    if clean in _WINDOWS_RESERVED_NAMES:
+        return f"{clean}_db"
+    return clean
 
 
 def to_singular(word: str) -> str:

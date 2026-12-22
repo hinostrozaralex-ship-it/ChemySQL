@@ -764,18 +764,26 @@ class DatabaseEngine:
             "has_embedded_db": sqlite_b64 is not None,
         }
 
-    def _decode_png_base64(self, data_url_or_b64: Optional[str]) -> Optional[bytes]:
+    def _decode_png_base64(self, data_url_or_b64: Optional[str], max_bytes: int = 15 * 1024 * 1024) -> Optional[bytes]:
         if not data_url_or_b64 or not isinstance(data_url_or_b64, str):
             return None
         raw = data_url_or_b64.strip()
         if not raw:
             return None
         if "," in raw and raw.lower().startswith("data:"):
-            raw = raw.split(",", 1)[1]
+            raw = raw.split(",", 1)[1].strip()
+        # Límite previo sobre base64 para evitar picos de memoria antes de decodificar
+        if len(raw) > int(max_bytes * 4 / 3) + 16:
+            return None
         try:
-            return base64.b64decode(raw)
+            decoded = base64.b64decode(raw, validate=True)
         except Exception:
             return None
+        if len(decoded) > max_bytes:
+            return None
+        if not decoded.startswith(b"\x89PNG\r\n\x1a\n"):
+            return None
+        return decoded
 
     def save_project_bundle(
         self,
@@ -1819,6 +1827,7 @@ class DatabaseEngine:
 
         # 4. Ejecutar DDL + DML en SQLite
         with self._connect(db_file) as conn:
+            _configure_safe_sqlite_conn(conn, max_seconds=6.0)
             conn.execute("PRAGMA foreign_keys = OFF;")
             cur = conn.cursor()
 
@@ -3236,6 +3245,17 @@ class DatabaseEngine:
                 if re.match(r"^(?:BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?|START\s+TRANSACTION|COMMIT(?:\s+TRANSACTION)?|END(?:\s+TRANSACTION)?)\b", upper_norm):
                     execution_log.append(f"Control transaccional gestionado automáticamente: {upper_norm.split()[0]}")
                     continue
+
+                # Bloquear PRAGMAs peligrosos que permiten corromper sqlite_master o eludir restricciones
+                if re.match(r"^PRAGMA\s+(?:[A-Z0-9_]+\.)?(?:WRITABLE_SCHEMA|TRUSTED_SCHEMA)\s*(?:=|\()", upper_norm):
+                    raise SQLExecutionDetailError(
+                        f"Error de seguridad en línea {stmt_line}: PRAGMA no permitido.",
+                        line=stmt_line,
+                        statement=raw_stmt.strip()[:220],
+                        raw_error="PRAGMA bloqueado por política de seguridad local.",
+                        hint="Por seguridad, no se permite modificar writable_schema ni trusted_schema desde el editor SQL.",
+                        rolled_back=False,
+                    )
 
                 conn = get_tx_conn(current_db)
                 cur = conn.cursor()

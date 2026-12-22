@@ -34,9 +34,9 @@ else:
     if VENV_SITE_PACKAGES.exists() and str(VENV_SITE_PACKAGES) not in sys.path:
         sys.path.insert(0, str(VENV_SITE_PACKAGES))
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
@@ -67,6 +67,24 @@ def create_app() -> FastAPI:
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type"],
     )
+
+    @app.middleware("http")
+    async def security_headers_and_host_guard(request: Request, call_next):
+        host_header = (request.headers.get("host") or "").strip().lower()
+        hostname = host_header.split(":", 1)[0] if host_header else ""
+        if hostname and hostname not in {"127.0.0.1", "localhost", "testserver"}:
+            return JSONResponse(status_code=400, content={"detail": "Cabecera Host no permitida."})
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        )
+        return response
 
     app.include_router(api_router)
 
